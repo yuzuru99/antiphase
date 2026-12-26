@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Antiphase — Confidential FHE CoW Batch TWAP Vault on BNB Chain</title>
+    <meta
+      name="description"
+      content="Antiphase cancels opposing encrypted BUY and SELL TWAP/DCA order flows inside Zama FHEVM on BNB Smart Chain before touching public liquidity."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="shell">
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="brand">
+            <svg class="brand-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+              <rect x="1" y="1" width="26" height="26" rx="7" stroke="rgba(255,255,255,0.16)" fill="#14181d" />
+              <path d="M5 14C7.2 8.5 10.2 8.5 14 14C17.8 19.5 20.8 19.5 23 14" stroke="#e2a93b" stroke-width="1.7" stroke-linecap="round" />
+              <path d="M5 14C7.2 19.5 10.2 19.5 14 14C17.8 8.5 20.8 8.5 23 14" stroke="#3ec9a7" stroke-width="1.7" stroke-linecap="round" />
+              <line x1="5" y1="14" x2="23" y2="14" stroke="#eef1f4" stroke-width="1.2" stroke-opacity="0.7" />
+            </svg>
+            <div class="brand-copy">
+              <span class="brand-name">ANTIPHASE</span>
+              <span class="brand-sub">BNB Chain FHEVM &middot; Chain 97</span>
+            </div>
+          </div>
+
+          <div class="telemetry-strip" aria-label="Live BSC Testnet metrics">
+            <div class="metric-chip">
+              <span class="metric-label">Chainlink BNB/USD</span>
+              <span id="top-price" class="metric-value mono">Loading...</span>
+            </div>
+            <div class="metric-chip">
+              <span class="metric-label">Active Epoch</span>
+              <span id="top-epoch" class="metric-value mono">#—</span>
+            </div>
+            <div class="metric-chip">
+              <span class="metric-label">Epoch Timer</span>
+              <span id="top-timer" class="metric-value mono">—</span>
+            </div>
+            <div class="metric-chip">
+              <span class="metric-label">Reserve Backstop</span>
+              <span id="top-reserve" class="metric-value mono">—</span>
+            </div>
+          </div>
+
+          <div class="wallet-bar">
+            <button id="btn-connect" class="btn btn-primary" type="button">Connect Wallet</button>
+          </div>
+        </div>
+      </header>
+
+      <main class="main">
+        <!-- Hero & Interactive Antiphase Oscilloscope -->
+        <section class="hero">
+          <div class="hero-copy">
+            <p class="eyebrow mono">CONFIDENTIAL COW BATCH TWAP / DCA &middot; ZAMA FHEVM + ERC-7984</p>
+            <h1>Cancel opposing flow before the market sees it.</h1>
+            <p class="hero-lead">
+              Institutional TWAP and DCA slices broadcast direction every block on public DEXs. Antiphase escrows
+              encrypted <strong>cUSDC</strong> and <strong>cWBNB</strong> intents, nets opposing waves homomorphically
+              at the live Chainlink midpoint, and exposes only the post-netting residual via Zama KMS threshold proof.
+            </p>
+            <div class="hero-invariants">
+              <div class="inv-item">
+                <span class="inv-num mono" id="hero-gas-delta">0</span>
+                <span class="inv-lbl">Gas / Log / HCU delta across BUY, SELL &amp; DECOY</span>
+              </div>
+              <div class="inv-item">
+                <span class="inv-num mono" id="hero-cow-res">0 wei</span>
+                <span class="inv-lbl">External reserve touched on matched CoW flow</span>
+              </div>
+              <div class="inv-item">
+                <span class="inv-num mono" id="hero-quorum">k &ge; 2</span>
+                <span class="inv-lbl">Live Zama KMS threshold proof &amp; encrypted Sybil quorum</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="scope-panel" aria-label="Interactive Antiphase wave cancellation oscilloscope">
+            <div class="scope-header">
+              <div>
+                <div class="scope-title">Antiphase Interference Monitor</div>
+                <div class="scope-sub">Drag slices or load live settled Chain 97 epochs</div>
+              </div>
+              <div class="scope-legend mono">
+                <span class="leg leg-buy">BUY (+A)</span>
+                <span class="leg leg-sell">SELL (&minus;B)</span>
+                <span class="leg leg-net">PUBLIC NET</span>
+              </div>
+            </div>
+
+            <div class="scope-canvas-wrap">
+              <canvas id="wave-canvas" width="640" height="220"></canvas>
+              <div class="scope-overlay-readout mono">
+                <span id="scope-match-pct">100.0% cancelled in FHE</span>
+                <span id="scope-net-badge">PUBLIC RESIDUAL: $0.00</span>
+              </div>
+            </div>
+
+            <div class="scope-controls">
+              <div class="slider-row">
+                <label for="sim-buy">
+                  <span>Encrypted BUY Slice (cUSDC)</span>
+                  <strong id="sim-buy-val" class="mono text-buy">$1,000</strong>
+                </label>
+                <input id="sim-buy" type="range" min="0" max="5000" step="50" value="1000" />
+              </div>
+              <div class="slider-row">
+                <label for="sim-sell">
+                  <span>Encrypted SELL Slice (cWBNB value)</span>
+                  <strong id="sim-sell-val" class="mono text-sell">$1,000</strong>
+                </label>
+                <input id="sim-sell" type="range" min="0" max="5000" step="50" value="1000" />
+              </div>
+
+              <div class="preset-row">
+                <button class="btn-chip active" data-preset="cow100" type="button">100% Antiphase Match</button>
+                <button class="btn-chip" data-preset="partial" type="button">Partial CoW + Reserve</button>
+                <button class="btn-chip" data-preset="sybil" type="button">Sybil Probe Blocked</button>
+              </div>
+
+              <div class="compare-strip">
+                <div class="cmp-col">
+                  <span class="cmp-head">Public AMM TWAP</span>
+                  <span id="cmp-public" class="cmp-val mono">$2,000 exposed &middot; ~$14.00 MEV + slippage</span>
+                </div>
+                <div class="cmp-col">
+                  <span class="cmp-head">Antiphase FHE Batch</span>
+                  <span id="cmp-anti" class="cmp-val mono text-net">$0 residual leaked &middot; 0% CoW impact</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Primary Console Navigation -->
+        <nav class="tabs" role="tablist" aria-label="Antiphase workspace views">
+          <button class="tab active" role="tab" aria-selected="true" data-tab="desk" type="button">
+            Trade &amp; TWAP Desk
+          </button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="receipts" type="button">
+            Receipts &amp; Audit ACL
+          </button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="proofs" type="button">
+            Live Chain 97 Proofs
+          </button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="architecture" type="button">
+            Contracts &amp; Security
+          </button>
+        </nav>
+
+        <!-- Status Toast / Execution Log Banner -->
+        <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
+
+        <!-- TAB 1: TRADE & TWAP DESK -->
+        <section id="tab-desk" class="tab-panel active">
+          <div class="provision-bar">
+            <div class="provision-meta">
+              <div class="section-label">BSC Testnet Setup &amp; ERC-7984 Readiness</div>
+              <p id="wallet-readiness-text" class="muted">
+                Read-only mode active. Connect a BSC Testnet wallet (Chain ID 97) to mint test cUSDC/cWBNB, encrypt
+                orders in browser via Zama SDK, and execute live transactions.
+              </p>
+            </div>
+            <div class="provision-actions">
+              <button id="btn-faucet-usdc" class="btn btn-secondary" type="button" disabled>
+                1. Mint &amp; Wrap 2,000 cUSDC
+              </button>
+              <button id="btn-faucet-wbnb" class="btn btn-secondary" type="button" disabled>
+                2. Mint &amp; Wrap 5 cWBNB
+              </button>
+              <button id="btn-approve-ops" class="btn btn-secondary" type="button" disabled>
+                3. Authorize Vault Operator
+              </button>
+            </div>
+          </div>
+
+          <div class="desk-grid">
+            <!-- Left: Order & TWAP Schedule Composer -->
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Confidential Intent Composer</h2>
+                  <p class="muted">Encrypts a paired (buyUsdc, sellWbnb) payload with Zama ZKPoK before submission.</p>
+                </div>
+                <div class="segmented" role="group" aria-label="Execution mode">
+                  <button class="seg active" data-mode="single" type="button">Single Slice</button>
+                  <button class="seg" data-mode="twap" type="button">TWAP Schedule</button>
+                </div>
+              </div>
+
+              <div class="side-selector" role="group" aria-label="Intent direction">
+                <button class="side-btn active" data-side="buy" type="button">
+                  <span class="side-title">BUY cWBNB</span>
+                  <span class="side-sub">Escrow cUSDC</span>
+                </button>
+                <button class="side-btn" data-side="sell" type="button">
+                  <span class="side-title">SELL cWBNB</span>
+                  <span class="side-sub">Escrow cWBNB</span>
+                </button>
+                <button class="side-btn" data-side="decoy" type="button">
+                  <span class="side-title">DECOY (0, 0)</span>
+                  <span class="side-sub">Cover Traffic</span>
+                </button>
+              </div>
+
+              <div class="form-grid">
+                <div class="field">
+                  <label id="lbl-amount" for="input-amount">Slice Amount (cUSDC)</label>
+                  <div class="input-wrap">
+                    <input id="input-amount" type="number" min="0" step="0.01" value="463.43" placeholder="0.00" />
+                    <span id="input-unit" class="input-unit mono">cUSDC</span>
+                  </div>
+                  <div id="input-estimate" class="field-hint mono">Est. midpoint fill: ~1.0000 cWBNB</div>
+                </div>
+
+                <div id="twap-slices-wrap" class="field hidden">
+                  <label for="input-slices">Number of Consecutive Epochs (2&ndash;16)</label>
+                  <div class="input-wrap">
+                    <input id="input-slices" type="number" min="2" max="16" step="1" value="3" />
+                    <span class="input-unit mono">EPOCHS</span>
+                  </div>
+                  <div id="twap-total-hint" class="field-hint mono">Total upfront escrow: 1,390.29 cUSDC</div>
+                </div>
+              </div>
+
+              <div class="privacy-footprint">
+                <div class="fp-row">
+                  <span>On-chain ERC-7984 legs</span>
+                  <span class="mono">cUSDC + cWBNB (unconditional dual pull)</span>
+                </div>
+                <div class="fp-row">
+                  <span>Direction leaked on BscScan</span>
+                  <span class="mono text-net">0 bits (BUY = SELL = DECOY gas &amp; logs)</span>
+                </div>
+                <div class="fp-row">
+                  <span>Zama SDK transport</span>
+                  <span class="mono">bscTestnet &middot; relayer.testnet.zama.org</span>
+                </div>
+              </div>
+
+              <button id="btn-submit-intent" class="btn btn-primary btn-full" type="button" disabled>
+                Encrypt &amp; Submit to Epoch #<span id="btn-epoch-num">—</span>
+              </button>
+            </div>
+
+            <!-- Right: Live Epoch Lifecycle & KMS Settlement -->
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Epoch Clearing &amp; KMS Settlement</h2>
+                  <p class="muted">Live on-chain state from AntiphaseVault on BSC Testnet.</p>
+                </div>
+                <button id="btn-refresh-chain" class="btn btn-ghost mono" type="button">Refresh</button>
+              </div>
+
+              <div class="epoch-selector-row">
+                <label for="inspect-epoch-id" class="mono">Epoch #</label>
+                <input id="inspect-epoch-id" type="number" min="1" step="1" value="1" class="epoch-num-input mono" />
+                <button id="btn-load-epoch" class="btn btn-secondary" type="button">Inspect</button>
+                <button id="btn-load-current" class="btn btn-ghost" type="button">Jump to Current</button>
+              </div>
+
+              <div id="epoch-inspector" class="epoch-inspector">
+                <div class="kv-grid">
+                  <div class="kv">
+                    <span class="k">Status</span>
+                    <span id="ep-status" class="v mono">—</span>
+                  </div>
+                  <div class="kv">
+                    <span class="k">Submissions (incl. decoys)</span>
+                    <span id="ep-subs" class="v mono">—</span>
+                  </div>
+                  <div class="kv">
+                    <span class="k">Clearing Price (Chainlink)</span>
+                    <span id="ep-price" class="v mono">—</span>
+                  </div>
+                  <div class="kv">
+                    <span class="k">Quorum Threshold</span>
+                    <span id="ep-quorum" class="v mono">—</span>
+                  </div>
+                  <div class="kv">
+                    <span class="k">Net cWBNB Residual</span>
+                    <span id="ep-net-wbnb" class="v mono">—</span>
+                  </div>
+                  <div class="kv">
+                    <span class="k">Net cUSDC Residual</span>
+                    <span id="ep-net-usdc" class="v mono">—</span>
+                  </div>
+                </div>
+
+                <div class="handles-box">
+                  <div class="handles-title mono">Encrypted Epoch Handles (Chain 97 Storage)</div>
+                  <div class="handle-row">
+                    <span>totalBuyUsdc (never decrypted)</span>
+                    <code id="ep-h-buy">—</code>
+                  </div>
+                  <div class="handle-row">
+                    <span>totalSellWbnb (never decrypted)</span>
+                    <code id="ep-h-sell">—</code>
+                  </div>
+                  <div class="handle-row">
+                    <span>publicDecryption[quorum, netWbnb, netUsdc]</span>
+                    <code id="ep-h-pub">—</code>
+                  </div>
+                </div>
+
+                <div class="action-stack">
+                  <button id="btn-close-epoch" class="btn btn-secondary" type="button" disabled>
+                    1. Close Elapsed Epoch (FHE Netting)
+                  </button>
+                  <button id="btn-finalize-epoch" class="btn btn-secondary" type="button" disabled>
+                    2. Fetch Zama KMS Proof &amp; Finalize
+                  </button>
+                  <button id="btn-claim-epoch" class="btn btn-primary" type="button" disabled>
+                    3. Claim Encrypted Fill / Refund
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Active TWAP Schedules -->
+          <div class="panel mt-24">
+            <div class="panel-head">
+              <div>
+                <h2>Multi-Epoch TWAP / DCA Schedules</h2>
+                <p class="muted">
+                  Permissionless slice execution: any keeper or user can drip due slices into the current open epoch.
+                </p>
+              </div>
+              <span id="schedule-count-badge" class="mono muted">0 schedules on-chain</span>
+            </div>
+            <div id="schedules-list" class="table-wrap">
+              <p class="muted">Loading on-chain schedules...</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: RECEIPTS & AUDIT ACL -->
+        <section id="tab-receipts" class="tab-panel">
+          <div class="desk-grid">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Private Receipt Decryption (EIP-712)</h2>
+                  <p class="muted">
+                    Decrypt your own encrypted input slice and fill receipt via Zama KMS user decryption.
+                  </p>
+                </div>
+              </div>
+              <div class="epoch-selector-row">
+                <label for="receipt-epoch-id" class="mono">Epoch #</label>
+                <input id="receipt-epoch-id" type="number" min="1" step="1" value="1" class="epoch-num-input mono" />
+                <label for="receipt-trader-addr" class="mono">Trader</label>
+                <input
+                  id="receipt-trader-addr"
+                  type="text"
+                  class="text-input mono"
+                  placeholder="0x... (defaults to connected wallet)"
+                />
+              </div>
+              <div class="action-row">
+                <button id="btn-load-handles" class="btn btn-secondary" type="button">Read Ciphertext Handles</button>
+                <button id="btn-user-decrypt" class="btn btn-primary" type="button" disabled>
+                  Sign EIP-712 &amp; Decrypt via Zama KMS
+                </button>
+              </div>
+              <div id="receipt-output" class="handles-box mt-16">
+                <div class="handles-title mono">Position &amp; Receipt Ciphertexts</div>
+                <p class="muted">Enter an Epoch ID and click "Read Ciphertext Handles".</p>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Scoped Compliance Disclosure</h2>
+                  <p class="muted">
+                    Grant read-only ACL permission to an auditor for a single epoch without revealing wallet balances or
+                    other epochs.
+                  </p>
+                </div>
+              </div>
+              <div class="field">
+                <label for="audit-epoch-id">Epoch ID to Disclose</label>
+                <input id="audit-epoch-id" type="number" min="1" step="1" value="1" class="text-input mono" />
+              </div>
+              <div class="field mt-12">
+                <label for="audit-address">Auditor Wallet Address</label>
+                <input id="audit-address" type="text" class="text-input mono" placeholder="0x..." />
+              </div>
+              <button id="btn-grant-audit" class="btn btn-primary btn-full mt-16" type="button" disabled>
+                Grant Scoped Audit ACL (FHE.allow)
+              </button>
+              <div class="privacy-footprint mt-16">
+                <div class="fp-row">
+                  <span>Scope granted</span>
+                  <span class="mono">Selected epoch buyUsdc, sellWbnb, claimedUsdc, claimedWbnb</span>
+                </div>
+                <div class="fp-row">
+                  <span>Scope withheld</span>
+                  <span class="mono text-net">Wallet cUSDC/cWBNB balances &amp; all other epochs</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: LIVE CHAIN 97 PROOFS -->
+        <section id="tab-proofs" class="tab-panel">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Live BSC Testnet Verification Report</h2>
+                <p class="muted">
+                  Real multi-wallet transactions executed on BSC Testnet (Chain ID 97) with Zama KMS threshold
+                  decryption and live Chainlink BNB/USD pricing.
+                </p>
+              </div>
+            </div>
+            <div id="live-proof-container">
+              <p class="muted">Loading live BSC Testnet proof telemetry...</p>
+            </div>
+          </div>
+
+          <div class="panel mt-24">
+            <div class="panel-head">
+              <div>
+                <h2>Foundry FHEVM HCU Budget &amp; Constant-Path Proof</h2>
+                <p class="muted">
+                  Measured with <code>@fhevm/forge</code> against BSC Testnet caps (20,000,000 tx HCU / 5,000,000 depth
+                  HCU).
+                </p>
+              </div>
+            </div>
+            <div id="hcu-table-wrap" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- TAB 4: CONTRACTS & SECURITY -->
+        <section id="tab-architecture" class="tab-panel">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Verified BSC Testnet Contracts (Chain ID 97)</h2>
+                <p class="muted">
+                  Built with <code>ZamaMultiChainConfig</code> (zero hardcoded coprocessor addresses; identical bytecode
+                  path for BSC Mainnet Chain 56).
+                </p>
+              </div>
+            </div>
+            <div id="contracts-table-wrap" class="table-wrap"></div>
+          </div>
+
+          <div class="panel mt-24">
+            <div class="panel-head">
+              <div>
+                <h2>Threat Model &amp; Cryptographic Guarantees</h2>
+                <p class="muted">Every attack surface tested in Foundry + live BSC Testnet.</p>
+              </div>
+            </div>
+            <div class="threat-grid">
+              <div class="threat-card">
+                <div class="threat-title">Side-Channel Leakage (Gas / Logs / HCU)</div>
+                <p>
+                  <code>submitIntent</code> and <code>claim</code> execute unconditionally on both <code>cUSDC</code>
+                  and <code>cWBNB</code> using encrypted zeros on the unused leg. BUY, SELL, and DECOY produce identical
+                  gas, identical event signatures, and identical HCU.
+                </p>
+              </div>
+              <div class="threat-card">
+                <div class="threat-title">Sybil Decoy Probing</div>
+                <p>
+                  Public submission count can be spoofed with 0-size decoys, so <code>closeEpoch</code> enforces an
+                  encrypted distinct-address <code>activeOrderCount &ge; minActiveQuorum</code> check. If unmet, net
+                  residuals are masked to <code>(0, 0)</code> before KMS decryption and all funds refund privately.
+                </p>
+              </div>
+              <div class="threat-card">
+                <div class="threat-title">ERC-7984 Silent-Zero Griefing</div>
+                <p>
+                  ERC-7984 transfers encrypted 0 instead of reverting on insufficient balance. Antiphase always accounts
+                  exclusively from the actual returned <code>euint64 transferred</code> handle, preserving 100% vault
+                  solvency across 128 fuzz runs.
+                </p>
+              </div>
+              <div class="threat-card">
+                <div class="threat-title">Forged KMS Proofs &amp; Liveness Escape Hatch</div>
+                <p>
+                  <code>finalizeEpoch</code> verifies threshold KMS signatures via <code>FHE.checkSignatures</code> over
+                  the exact 3 stored handles. If relayers ever stall past <code>DECRYPT_TIMEOUT</code> (1h),
+                  <code>abortStaleEpoch</code> unlocks 100% encrypted refunds permissionlessly.
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer class="footer">
+        <div class="footer-inner mono">
+          <span>Antiphase Protocol &middot; BNB Privacy Hackathon (Zama Confidential Onchain Finance)</span>
+          <span>100% BSC Testnet (Chain ID 97) &middot; Open-Source MIT</span>
+        </div>
+      </footer>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

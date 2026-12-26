@@ -1,0 +1,24 @@
+# Secrets & keys (NEVER commit)
+.env
+.env.*
+*.key
+*.pem
+*burner*
+*mnemonic*
+*secret*
+.testnet_burner/
+
+# Dependencies & build outputs
+node_modules/
+out/
+cache/
+broadcast/
+web/node_modules/
+web/dist/
+coverage/
+lcov.info
+
+# OS / IDE
+.DS_Store
+*.log
+*.swp

@@ -1,0 +1,44 @@
+[
+  {
+    "fn": "submitIntent(epochId, encBuy, encSell, proof)",
+    "txHcu": 2377194,
+    "depthHcu": 588000,
+    "variance": "0 log diff · 0 HCU diff"
+  },
+  {
+    "fn": "closeEpoch(epochId)",
+    "txHcu": 5223096,
+    "depthHcu": 2193000,
+    "variance": "O(1) batch-size independent"
+  },
+  {
+    "fn": "finalizeEpoch(epochId, cleartexts, proof) [100% CoW]",
+    "txHcu": 0,
+    "depthHcu": 0,
+    "variance": "0 Reserve touch · KMS verified"
+  },
+  {
+    "fn": "claim(epochId)",
+    "txHcu": 5014064,
+    "depthHcu": 2290000,
+    "variance": "0 gas · 0 log · 0 HCU diff"
+  },
+  {
+    "fn": "createSchedule(encBuy, encSell, proof, slices, start)",
+    "txHcu": 3332064,
+    "depthHcu": 1287000,
+    "variance": "Constant-path dual escrow"
+  },
+  {
+    "fn": "executeScheduleSlice(scheduleId)",
+    "txHcu": 1967130,
+    "depthHcu": 600000,
+    "variance": "Permissionless keeper drip"
+  },
+  {
+    "fn": "cancelSchedule(scheduleId)",
+    "txHcu": 1172096,
+    "depthHcu": 369000,
+    "variance": "Constant-path dual refund"
+  }
+]

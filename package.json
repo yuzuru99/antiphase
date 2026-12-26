@@ -1,0 +1,22 @@
+{
+  "name": "antiphase",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Antiphase — Confidential FHE CoW Batch TWAP/DCA Vault on BNB Smart Chain (Zama FHEVM + ERC-7984)",
+  "scripts": {
+    "build:contracts": "forge build",
+    "test:contracts": "forge test -vv",
+    "e2e:bsc97": "node scripts/live_e2e_bsc97.mjs",
+    "dev:web": "npm --prefix web run dev",
+    "build:web": "npm --prefix web run build"
+  },
+  "dependencies": {
+    "@fhevm/forge": "0.14.2",
+    "@fhevm/solidity": "0.14.9",
+    "@openzeppelin/confidential-contracts": "0.5.3",
+    "@openzeppelin/contracts": "^5.6.1",
+    "@zama-fhe/sdk": "3.10.0",
+    "viem": "^2.31.0"
+  }
+}
