@@ -48,10 +48,12 @@ Oracle snapshot at execution: **Chainlink `BNB/USD` = `$463.427827`** (`isChainl
   - `finalizeEpoch(3)` (Aborted): [`0xcf95bc05…519a0e2`](https://testnet.bscscan.com/tx/0xcf95bc055ca894ae86d92c8090ee8eb7eb992674675b2837559114105519a0e2)
   - Alice 100% encrypted refund: [`0x00aab5bd…9c90908c9`](https://testnet.bscscan.com/tx/0x00aab5bd1658edfc71d843f38cd4166b11ba8dbb4acfcb6415cc5f19c90908c9)
 
-### Live Multi-Epoch Encrypted TWAP Schedules (slice 1 executed in Epoch #4)
+### Live Multi-Epoch Encrypted TWAP Schedules
 - **Schedule #1 (4-Epoch BUY TWAP, `0.5` BNB eq / slice):** [`0x9843c2af…10818312`](https://testnet.bscscan.com/tx/0x9843c2af3d183dac68c34d70f7e5d5434d83009ff25dbecf7da5797c10818312)
 - **Schedule #2 (4-Epoch SELL TWAP, `0.5` cWBNB / slice):** [`0x3b170cb7…3ca6f406`](https://testnet.bscscan.com/tx/0x3b170cb7c0569cd0d1dd0a66e866db2258225ae9c2aa1867b00d2b573ca6f406)
 - **Permissionless Slice 1 Drips into Epoch #4:** [`0x3876a11d…3d95673`](https://testnet.bscscan.com/tx/0x3876a11d1c0c0ebf8871b2b4800b8765bc17e9a9f74205b38ce43ed573d95673) · [`0x678549b7…18f13196`](https://testnet.bscscan.com/tx/0x678549b7355c914830261dd58f38ea006acf39e3aaa26332feac6f2218f13196)
+- **Schedule #5 (16-Epoch BUY TWAP, `~233.09` cUSDC / slice, Epoch #9+):** [`0x5d6a4bad…446cd32d`](https://testnet.bscscan.com/tx/0x5d6a4badb3f2b56d08d7b37588a53056b0afdc35ea4ee28bd20f0f74446cd32d) · Slice 1 dripped into Epoch #9: [`0x1da7f30a…847e6ad2c`](https://testnet.bscscan.com/tx/0x1da7f30a5612550a642785579e17f80975312cecd1b9a68f0ff3185847e6ad2c)
+- **Schedule #6 (16-Epoch SELL TWAP, `0.5` cWBNB / slice, Epoch #9+):** [`0x2758dc1a…26eda70e`](https://testnet.bscscan.com/tx/0x2758dc1a21bfa720e50fb4c4e13ad03ddba310daf04cf0ec2bbe541a26eda70e) *(due immediately in Epoch #9 for 1-click judge testing)*
 
 ---
 

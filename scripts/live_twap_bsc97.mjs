@@ -13,6 +13,8 @@ import { node as zamaNodeRelayer } from "@zama-fhe/sdk/node";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 const RPC_URL = process.env.BSC_TESTNET_RPC || "https://data-seed-prebsc-1-s1.bnbchain.org:8545";
+const TOTAL_SLICES = Math.max(2, Math.min(64, Number(process.env.TOTAL_SLICES || 16)));
+const DRIP_MODE = (process.env.DRIP_MODE || "one").toLowerCase(); // "none" | "one" | "both"
 const TX_GAS_PRICE = 3_000_000_000n;
 const MAX_UINT48 = 281474976710655;
 const MAX_UINT256 = (1n << 256n) - 1n;
@@ -30,6 +32,7 @@ const ORACLE_ABI = parseAbi([
 ]);
 const VAULT_ABI = parseAbi([
   "function currentEpochId() external view returns (uint256)",
+  "function nextScheduleId() external view returns (uint256)",
   "function createSchedule(bytes32 encSliceBuyUsdc, bytes32 encSliceSellWbnb, bytes inputProof, uint16 totalSlices, uint256 startEpochId) external returns (uint256)",
   "function executeScheduleSlice(uint256 scheduleId) external",
 ]);
@@ -50,34 +53,41 @@ async function main() {
   const deployerAcc = privateKeyToAccount(pk);
   const deployerWc = createWalletClient({ account: deployerAcc, chain: viemBscTestnet, transport: http(RPC_URL, { retryCount: 4 }) });
 
-  // Create 2 institutional treasury demo wallets (DAO Buyer + Market Maker Seller)
+  const [priceE6] = await pub.readContract({ address: deploy.oracle, abi: ORACLE_ABI, functionName: "getPriceE6" });
+  const currEp = await pub.readContract({ address: deploy.vault, abi: VAULT_ABI, functionName: "currentEpochId" });
+
+  // Create 2 distinct institutional treasury demo wallets (DAO Buyer + Market Maker Seller)
   const buyDao = privateKeyToAccount(generatePrivateKey());
   const sellDesk = privateKeyToAccount(generatePrivateKey());
   const buyWc = createWalletClient({ account: buyDao, chain: viemBscTestnet, transport: http(RPC_URL, { retryCount: 4 }) });
   const sellWc = createWalletClient({ account: sellDesk, chain: viemBscTestnet, transport: http(RPC_URL, { retryCount: 4 }) });
 
   for (const acc of [buyDao, sellDesk]) {
-    const h = await deployerWc.sendTransaction({ to: acc.address, value: parseEther("0.015"), gasPrice: TX_GAS_PRICE });
+    const h = await deployerWc.sendTransaction({ to: acc.address, value: parseEther("0.02"), gasPrice: TX_GAS_PRICE });
     await pub.waitForTransactionReceipt({ hash: h });
   }
 
-  // Provision Buy DAO (3,000 cUSDC + enc(0) cWBNB) & Sell Desk (enc(0) cUSDC + 6 cWBNB)
-  await sendAndWait(pub, buyWc, { address: deploy.usdcMock, abi: ERC20_ABI, functionName: "mint", args: [buyDao.address, 3_000_000_000n] });
+  // Size each slice at ~0.5 BNB equivalent and mint/wrap enough for all TOTAL_SLICES upfront
+  const buySlice = BigInt(priceE6) / 2n;
+  const buyTotalMint = buySlice * BigInt(TOTAL_SLICES) + 1_000_000_000n;
+  const sellSlice = 500_000n; // 0.5 cWBNB (6 decimals)
+  const sellTotalWbnb = parseEther(String(Math.ceil(0.5 * TOTAL_SLICES) + 2));
+
+  // Provision Buy DAO (cUSDC + enc(0) cWBNB)
+  await sendAndWait(pub, buyWc, { address: deploy.usdcMock, abi: ERC20_ABI, functionName: "mint", args: [buyDao.address, buyTotalMint] });
   await sendAndWait(pub, buyWc, { address: deploy.usdcMock, abi: ERC20_ABI, functionName: "approve", args: [deploy.cUSDC, MAX_UINT256] });
-  await sendAndWait(pub, buyWc, { address: deploy.cUSDC, abi: WRAPPER_ABI, functionName: "wrap", args: [buyDao.address, 3_000_000_000n] });
+  await sendAndWait(pub, buyWc, { address: deploy.cUSDC, abi: WRAPPER_ABI, functionName: "wrap", args: [buyDao.address, buyTotalMint] });
   await sendAndWait(pub, buyWc, { address: deploy.cWBNB, abi: WRAPPER_ABI, functionName: "wrap", args: [buyDao.address, 0n] });
   await sendAndWait(pub, buyWc, { address: deploy.cUSDC, abi: WRAPPER_ABI, functionName: "setOperator", args: [deploy.vault, MAX_UINT48] });
   await sendAndWait(pub, buyWc, { address: deploy.cWBNB, abi: WRAPPER_ABI, functionName: "setOperator", args: [deploy.vault, MAX_UINT48] });
 
-  await sendAndWait(pub, sellWc, { address: deploy.wbnbMock, abi: ERC20_ABI, functionName: "mint", args: [sellDesk.address, parseEther("6")] });
+  // Provision Sell Desk (enc(0) cUSDC + cWBNB)
+  await sendAndWait(pub, sellWc, { address: deploy.wbnbMock, abi: ERC20_ABI, functionName: "mint", args: [sellDesk.address, sellTotalWbnb] });
   await sendAndWait(pub, sellWc, { address: deploy.wbnbMock, abi: ERC20_ABI, functionName: "approve", args: [deploy.cWBNB, MAX_UINT256] });
-  await sendAndWait(pub, sellWc, { address: deploy.cWBNB, abi: WRAPPER_ABI, functionName: "wrap", args: [sellDesk.address, parseEther("6")] });
+  await sendAndWait(pub, sellWc, { address: deploy.cWBNB, abi: WRAPPER_ABI, functionName: "wrap", args: [sellDesk.address, sellTotalWbnb] });
   await sendAndWait(pub, sellWc, { address: deploy.cUSDC, abi: WRAPPER_ABI, functionName: "wrap", args: [sellDesk.address, 0n] });
   await sendAndWait(pub, sellWc, { address: deploy.cUSDC, abi: WRAPPER_ABI, functionName: "setOperator", args: [deploy.vault, MAX_UINT48] });
   await sendAndWait(pub, sellWc, { address: deploy.cWBNB, abi: WRAPPER_ABI, functionName: "setOperator", args: [deploy.vault, MAX_UINT48] });
-
-  const [priceE6] = await pub.readContract({ address: deploy.oracle, abi: ORACLE_ABI, functionName: "getPriceE6" });
-  const currEp = await pub.readContract({ address: deploy.vault, abi: VAULT_ABI, functionName: "currentEpochId" });
 
   const makeSdk = (wc) =>
     new ZamaSDK(
@@ -93,8 +103,7 @@ async function main() {
   const buySdk = makeSdk(buyWc);
   const sellSdk = makeSdk(sellWc);
 
-  // Schedule #1: 4-epoch encrypted BUY TWAP (0.5 BNB eq / epoch)
-  const buySlice = BigInt(priceE6) / 2n;
+  const buySchedId = await pub.readContract({ address: deploy.vault, abi: VAULT_ABI, functionName: "nextScheduleId" });
   const encBuy = await buySdk.encrypt({
     values: [
       { value: buySlice, type: "euint64" },
@@ -103,47 +112,73 @@ async function main() {
     contractAddress: deploy.vault,
     userAddress: buyDao.address,
   });
-  const recSched1 = await sendAndWait(pub, buyWc, {
+  const recSchedBuy = await sendAndWait(pub, buyWc, {
     address: deploy.vault,
     abi: VAULT_ABI,
     functionName: "createSchedule",
-    args: [encBuy.encryptedValues[0], encBuy.encryptedValues[1], encBuy.inputProof, 4, currEp],
+    args: [encBuy.encryptedValues[0], encBuy.encryptedValues[1], encBuy.inputProof, TOTAL_SLICES, currEp],
   });
 
-  // Schedule #2: 4-epoch encrypted SELL TWAP (0.5 cWBNB / epoch)
+  const sellSchedId = await pub.readContract({ address: deploy.vault, abi: VAULT_ABI, functionName: "nextScheduleId" });
   const encSell = await sellSdk.encrypt({
     values: [
       { value: 0n, type: "euint64" },
-      { value: 500_000n, type: "euint64" },
+      { value: sellSlice, type: "euint64" },
     ],
     contractAddress: deploy.vault,
     userAddress: sellDesk.address,
   });
-  const recSched2 = await sendAndWait(pub, sellWc, {
+  const recSchedSell = await sendAndWait(pub, sellWc, {
     address: deploy.vault,
     abi: VAULT_ABI,
     functionName: "createSchedule",
-    args: [encSell.encryptedValues[0], encSell.encryptedValues[1], encSell.inputProof, 4, currEp],
+    args: [encSell.encryptedValues[0], encSell.encryptedValues[1], encSell.inputProof, TOTAL_SLICES, currEp],
   });
 
-  // Drip Slice 1 of both schedules into the current epoch permissionlessly!
-  const recDrip1 = await sendAndWait(pub, deployerWc, {
-    address: deploy.vault,
-    abi: VAULT_ABI,
-    functionName: "executeScheduleSlice",
-    args: [1n],
-  });
-  const recDrip2 = await sendAndWait(pub, deployerWc, {
-    address: deploy.vault,
-    abi: VAULT_ABI,
-    functionName: "executeScheduleSlice",
-    args: [2n],
-  });
+  const dripHashes = [];
+  if (DRIP_MODE === "one" || DRIP_MODE === "both") {
+    const recDrip1 = await sendAndWait(pub, deployerWc, {
+      address: deploy.vault,
+      abi: VAULT_ABI,
+      functionName: "executeScheduleSlice",
+      args: [buySchedId],
+    });
+    dripHashes.push({ scheduleId: Number(buySchedId), tx: recDrip1.transactionHash });
+  }
+  if (DRIP_MODE === "both") {
+    const recDrip2 = await sendAndWait(pub, deployerWc, {
+      address: deploy.vault,
+      abi: VAULT_ABI,
+      functionName: "executeScheduleSlice",
+      args: [sellSchedId],
+    });
+    dripHashes.push({ scheduleId: Number(sellSchedId), tx: recDrip2.transactionHash });
+  }
 
-  console.log("LIVE TWAP SCHEDULES CREATED & SLICE 1 DRIPPED:");
-  console.log("  Schedule #1 (BUY TWAP):", recSched1.transactionHash);
-  console.log("  Schedule #2 (SELL TWAP):", recSched2.transactionHash);
-  console.log("  Slice 1 drips:", recDrip1.transactionHash, recDrip2.transactionHash);
+  console.log(
+    JSON.stringify(
+      {
+        startEpochId: Number(currEp),
+        totalSlices: TOTAL_SLICES,
+        dripMode: DRIP_MODE,
+        buySchedule: {
+          id: Number(buySchedId),
+          owner: buyDao.address,
+          sliceUsdcE6: buySlice.toString(),
+          tx: recSchedBuy.transactionHash,
+        },
+        sellSchedule: {
+          id: Number(sellSchedId),
+          owner: sellDesk.address,
+          sliceWbnbE6: sellSlice.toString(),
+          tx: recSchedSell.transactionHash,
+        },
+        drips: dripHashes,
+      },
+      null,
+      2
+    )
+  );
   process.exit(0);
 }
 
