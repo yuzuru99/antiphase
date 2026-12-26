@@ -1,8 +1,8 @@
 /**
- * Antiphase Interference Oscilloscope
- * Renders two opposing encrypted TWAP waves (+BUY amber, -SELL teal) and their
- * resulting public on-chain residual (platinum). When BUY == SELL, destructive
- * interference flattens the public footprint cleanly to 0.00.
+ * Antiphase Interference Oscilloscope v2
+ * Renders two opposing encrypted TWAP waves (+BUY gold 0 deg, -SELL emerald 180 deg)
+ * with translucent phase envelopes, interference cancellation markers, and the crisp
+ * white/green public on-chain residual line.
  */
 export function initOscilloscope() {
   const canvas = document.getElementById("wave-canvas");
@@ -41,9 +41,9 @@ export function initOscilloscope() {
     if (state.sybilMode) {
       matchPctEl.textContent = "Encrypted quorum = 1/2 (Sybil decoys ignored)";
       netBadgeEl.textContent = "MASKED PUBLIC OUTPUT: (false, $0.00)";
-      netBadgeEl.style.color = "#df6d59";
+      netBadgeEl.style.color = "#e26d5a";
       cmpPublicEl.textContent = `${fmtUsd(buy)} single order exposed to front-runners`;
-      cmpAntiEl.textContent = "Masked to $0.00 · Epoch aborted & 100% refunded privately";
+      cmpAntiEl.textContent = "Masked to $0.00 · Aborted & 100% refunded privately";
       return;
     }
 
@@ -59,15 +59,13 @@ export function initOscilloscope() {
       net === 0
         ? "PUBLIC RESIDUAL: $0.00 (0 RESERVE TOUCH)"
         : `PUBLIC RESIDUAL: ${dir} ${fmtUsd(net)}`;
-    netBadgeEl.style.color = net === 0 ? "#3ec9a7" : "#f0f2ee";
+    netBadgeEl.style.color = net === 0 ? "#34d399" : "#f5f6f2";
 
-    // Illustrative 70 bps combined sandwich + AMM price impact vs 0 bps CoW matched portion
     const estPublicLoss = gross * 0.007;
-    const estAntiLoss = net * 0.0015;
     cmpPublicEl.textContent = `${fmtUsd(gross)} exposed · ~$${estPublicLoss.toFixed(2)} MEV + slippage`;
     cmpAntiEl.textContent =
       net === 0
-        ? "$0 residual leaked · 0% CoW impact · 0 Reserve touch"
+        ? "$0 leaked · 0% CoW impact · 0 Reserve touch"
         : `Only ${fmtUsd(net)} hits Reserve · ${fmtUsd(cowVolume)} matched at 0% slippage`;
   }
 
@@ -112,7 +110,7 @@ export function initOscilloscope() {
     const rect = canvas.getBoundingClientRect();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(300, Math.floor(rect.width));
-    const h = 205;
+    const h = 220;
     if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
       canvas.width = w * dpr;
       canvas.height = h * dpr;
@@ -121,21 +119,36 @@ export function initOscilloscope() {
     return { w, h };
   }
 
-  function drawWave(w, midY, amp, freq, phaseOffset, strokeStyle, lineWidth, dashed) {
+  function sampleWave(t, midY, amp, freq, phaseOffset) {
+    const env = Math.pow(Math.sin(t * Math.PI), 0.55);
+    return midY - Math.sin(t * Math.PI * 2 * freq + state.phase + phaseOffset) * amp * env;
+  }
+
+  function drawRibbonWave(w, midY, amp, freq, phaseOffset, strokeStyle, fillStyle, lineWidth, dashed) {
+    const steps = 160;
     ctx.save();
+
+    if (fillStyle) {
+      ctx.beginPath();
+      ctx.moveTo(0, midY);
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        ctx.lineTo(t * w, sampleWave(t, midY, amp, freq, phaseOffset));
+      }
+      ctx.lineTo(w, midY);
+      ctx.closePath();
+      ctx.fillStyle = fillStyle;
+      ctx.fill();
+    }
+
     ctx.beginPath();
-    if (dashed) ctx.setLineDash([5, 5]);
+    if (dashed) ctx.setLineDash([6, 5]);
     ctx.strokeStyle = strokeStyle;
     ctx.lineWidth = lineWidth;
-
-    const steps = 160;
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
       const x = t * w;
-      // Smooth Hann window envelope at edges so wave terminates cleanly on axis
-      const env = Math.sin(t * Math.PI);
-      const envSmooth = Math.pow(env, 0.55);
-      const y = midY - Math.sin(t * Math.PI * 2 * freq + state.phase + phaseOffset) * amp * envSmooth;
+      const y = sampleWave(t, midY, amp, freq, phaseOffset);
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
@@ -147,14 +160,13 @@ export function initOscilloscope() {
     const { w, h } = resize();
     const midY = h / 2;
 
-    // Smooth interpolation
     state.displayBuy += (state.buyUsd - state.displayBuy) * 0.14;
     state.displaySell += (state.sellUsd - state.displaySell) * 0.14;
-    state.phase += 0.028;
+    state.phase += 0.026;
 
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle oscilloscope calibration axis (minimal ticks, no noisy grid)
+    // Subtle calibration baseline + micro ticks
     ctx.strokeStyle = "rgba(255, 255, 255, 0.09)";
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -162,13 +174,14 @@ export function initOscilloscope() {
     ctx.lineTo(w, midY);
     ctx.stroke();
 
-    const tickStep = w / 12;
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
-    for (let i = 1; i < 12; i++) {
+    const tickStep = w / 16;
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.055)";
+    for (let i = 1; i < 16; i++) {
       const x = i * tickStep;
+      const tall = i % 4 === 0 ? 7 : 3;
       ctx.beginPath();
-      ctx.moveTo(x, midY - 4);
-      ctx.lineTo(x, midY + 4);
+      ctx.moveTo(x, midY - tall);
+      ctx.lineTo(x, midY + tall);
       ctx.stroke();
     }
 
@@ -183,19 +196,76 @@ export function initOscilloscope() {
       ? 0
       : Math.sign(rawDiff) * scaleAmp(Math.abs(rawDiff));
 
-    // BUY wave (+phase, amber dashed)
+    // Subtle vertical cancellation field lines where opposing waves overlap
+    const overlapAmp = Math.min(buyAmp, sellAmp);
+    if (overlapAmp > 2 && !state.sybilMode) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(245, 246, 242, 0.075)";
+      ctx.lineWidth = 1;
+      for (let i = 2; i < 30; i++) {
+        const t = i / 32;
+        const x = t * w;
+        const yBuy = sampleWave(t, midY, overlapAmp, 2.2, 0);
+        const ySell = sampleWave(t, midY, overlapAmp, 2.2, Math.PI);
+        ctx.beginPath();
+        ctx.moveTo(x, yBuy);
+        ctx.lineTo(x, ySell);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // BUY wave (+0 deg, gold)
     if (buyAmp > 0.5) {
-      drawWave(w, midY, buyAmp, 2.2, 0, "rgba(226, 169, 59, 0.85)", 1.6, true);
+      drawRibbonWave(
+        w,
+        midY,
+        buyAmp,
+        2.2,
+        0,
+        "rgba(240, 185, 59, 0.9)",
+        "rgba(240, 185, 59, 0.075)",
+        1.7,
+        true
+      );
     }
 
-    // SELL wave (180 deg inverted antiphase, teal dashed)
+    // SELL wave (180 deg inverted, emerald-green)
     if (sellAmp > 0.5) {
-      drawWave(w, midY, sellAmp, 2.2, Math.PI, "rgba(62, 201, 167, 0.85)", 1.6, true);
+      drawRibbonWave(
+        w,
+        midY,
+        sellAmp,
+        2.2,
+        Math.PI,
+        "rgba(52, 211, 153, 0.9)",
+        "rgba(52, 211, 153, 0.075)",
+        1.7,
+        true
+      );
     }
 
-    // Resulting PUBLIC ON-CHAIN NET WAVE (solid platinum, flatlines to 0 on match or Sybil block!)
-    const netColor = Math.abs(netAmp) < 1.2 ? "#3ec9a7" : "#eef1f4";
-    drawWave(w, midY, netAmp, 2.2, 0, netColor, 2.5, false);
+    // PUBLIC ON-CHAIN NET RESIDUAL (solid crisp white or emerald flatline at 0!)
+    const isCancelled = Math.abs(netAmp) < 1.2;
+    const netColor = state.sybilMode ? "#e26d5a" : isCancelled ? "#34d399" : "#f5f6f2";
+    ctx.save();
+    ctx.shadowColor = isCancelled ? "rgba(52, 211, 153, 0.45)" : "rgba(245, 246, 242, 0.25)";
+    ctx.shadowBlur = isCancelled ? 10 : 6;
+    drawRibbonWave(w, midY, netAmp, 2.2, 0, netColor, null, 2.6, false);
+    ctx.restore();
+
+    // Subtle corner phase markers inside viewport
+    ctx.save();
+    ctx.font = '500 10px "IBM Plex Mono", monospace';
+    ctx.fillStyle = "rgba(240, 185, 59, 0.72)";
+    ctx.fillText("φ = 0°  +BUY", 12, 18);
+    ctx.fillStyle = "rgba(52, 211, 153, 0.72)";
+    ctx.fillText("φ = 180°  −SELL", 12, h - 10);
+    ctx.fillStyle = "rgba(152, 160, 171, 0.65)";
+    const tag = state.sybilMode ? "QUORUM MASK ACTIVE" : isCancelled ? "DESTRUCTIVE INTERFERENCE = 0" : "RESIDUAL TO RESERVE";
+    const tw = ctx.measureText(tag).width;
+    ctx.fillText(tag, w - tw - 12, 18);
+    ctx.restore();
 
     requestAnimationFrame(render);
   }
