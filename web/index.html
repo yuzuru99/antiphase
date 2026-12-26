@@ -155,7 +155,7 @@
               <div id="twap-slices-wrap" class="composer-well hidden">
                 <div class="well-top mono">
                   <label for="input-slices">CONSECUTIVE EPOCHS (2&ndash;16)</label>
-                  <span class="text-dim">AUTO-DRIP</span>
+                  <span class="text-dim">MANUAL DRIP</span>
                 </div>
                 <div class="well-input-row">
                   <input id="input-slices" type="number" min="2" max="16" step="1" value="4" class="mono" />
@@ -175,7 +175,7 @@
                 </div>
                 <div class="spec-row">
                   <span>Clearing Oracle</span>
-                  <strong>Chainlink BNB/USD</strong>
+                  <strong id="oracle-source">Chainlink BNB/USD</strong>
                 </div>
                 <div class="spec-row">
                   <span>Client Encryption</span>
@@ -186,6 +186,7 @@
               <button id="btn-submit-intent" class="btn btn-white btn-full mono" type="button" disabled>
                 ENCRYPT &amp; SUBMIT TO EPOCH #—
               </button>
+              <p id="quorum-hint" class="well-hint mono">An epoch settles only with 2 or more active wallets. Otherwise everyone gets a full refund.</p>
             </div>
 
             <!-- COL 2: SIDE-CHANNEL VERIFICATION (Clinical Matrix + FHE Interior Inspector) -->
@@ -320,7 +321,7 @@
 
               <div class="panel-footer-strip mono">
                 <span class="live-dot"></span>
-                <span>TWAP ENGINE ACTIVE &middot; PERMISSIONLESS KEEPER DRIP</span>
+                <span>NO BOT RUNNING &middot; ANY WALLET CAN EXECUTE A DUE SLICE</span>
               </div>
             </div>
           </section>

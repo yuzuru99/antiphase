@@ -47,14 +47,17 @@ const state = {
   walletClient: null,
   account: null,
   zamaSdk: null,
-  zamaReadOnlySdk: null,
   priceE6: 463_430_000,
   isChainlinkLive: true,
   chainClockOffset: 0,
   currentEpochId: 1,
   currentEpochClosesAt: 0,
+  currentEpochSubs: 0,
+  currentEpochMinQuorum: 2,
+  amountTouched: false,
   inspectedEpochId: 1,
   inspectedEpoch: null,
+  inspectedPosition: null,
   mode: "single",
   side: "buy",
   busy: false,
@@ -95,33 +98,16 @@ function switchTab(tabName) {
   });
 }
 
-function getZamaSdk(requireWallet = false) {
-  if (requireWallet) {
-    if (!state.walletClient || !state.account) {
-      throw new Error("Connect a BSC Testnet wallet first.");
-    }
-    if (!state.zamaSdk) {
-      const cfg = createConfig({
-        chains: [zamaBscTestnet],
-        publicClient: state.publicClient,
-        walletClient: state.walletClient,
-        relayers: {
-          [zamaBscTestnet.id]: zamaWebRelayer({
-            offloadWorker: "/encrypt.worker.js",
-            timeout: 180_000,
-          }),
-        },
-        storage: memoryStorage,
-      });
-      state.zamaSdk = new ZamaSDK(cfg);
-    }
-    return state.zamaSdk;
+// The SDK reads walletClient.account on every call, public decryption included, so it always needs a connected wallet.
+function getZamaSdk() {
+  if (!state.walletClient || !state.account) {
+    throw new Error("Connect a BSC Testnet wallet first.");
   }
-
-  if (!state.zamaReadOnlySdk) {
+  if (!state.zamaSdk) {
     const cfg = createConfig({
       chains: [zamaBscTestnet],
       publicClient: state.publicClient,
+      walletClient: state.walletClient,
       relayers: {
         [zamaBscTestnet.id]: zamaWebRelayer({
           offloadWorker: "/encrypt.worker.js",
@@ -130,9 +116,9 @@ function getZamaSdk(requireWallet = false) {
       },
       storage: memoryStorage,
     });
-    state.zamaReadOnlySdk = new ZamaSDK(cfg);
+    state.zamaSdk = new ZamaSDK(cfg);
   }
-  return state.zamaReadOnlySdk;
+  return state.zamaSdk;
 }
 
 async function ensureBscTestnet() {
@@ -175,6 +161,8 @@ async function connectWallet() {
     if (!nextAcc) return;
     bindWalletAccount(nextAcc);
     await refreshWalletReadiness();
+    await loadSchedules();
+    await loadInspectedEpoch(state.inspectedEpochId);
     setBanner(`Wallet connected on BSC Testnet (Chain 97): <span class="mono">${shortHex(nextAcc, 10, 8)}</span>`, "ok");
   } catch (err) {
     setBanner(`Wallet connection error: ${err.shortMessage || err.message}`, "err");
@@ -183,6 +171,7 @@ async function connectWallet() {
 
 function bindWalletAccount(addr) {
   if (state.account && addr && state.account.toLowerCase() === addr.toLowerCase()) return;
+  const prevAccount = state.account;
   state.account = addr || null;
   state.zamaSdk = null;
   state.walletClient = addr
@@ -208,9 +197,11 @@ function bindWalletAccount(addr) {
     if (el) el.disabled = !addr || !state.deploy;
   });
 
-  if (addr && $("receipt-trader-addr") && !$("receipt-trader-addr").value) {
-    $("receipt-trader-addr").value = addr;
+  const traderInput = $("receipt-trader-addr");
+  if (traderInput && (!traderInput.value || traderInput.value.toLowerCase() === (prevAccount || "").toLowerCase())) {
+    traderInput.value = addr || "";
   }
+  state.lastReceiptHandles = null;
   updateEpochActionButtons();
 }
 
@@ -256,6 +247,32 @@ async function refreshWalletReadiness() {
     el.innerHTML = `Wallet <span class="mono">${shortHex(state.account)}</span> &middot; cUSDC: <strong class="${usdcInit ? "text-sell" : "text-buy"}">${usdcInit ? "Initialized" : "Mint Step 1"}</strong> &middot; cWBNB: <strong class="${wbnbInit ? "text-sell" : "text-buy"}">${wbnbInit ? "Initialized" : "Mint Step 2"}</strong> &middot; Operator: <strong class="${opUsdc && opWbnb ? "text-sell" : "text-buy"}">${opUsdc && opWbnb ? "Authorized" : "Approve Step 3"}</strong>`;
   } catch (err) {
     el.textContent = `Connected ${shortHex(state.account)} (RPC sync pending: ${err.message?.slice(0, 60)})`;
+  }
+}
+
+// ERC-7984 moves 0 instead of reverting when the balance is too small, so read the balance before an order is sent.
+async function requireBalance(side, needE6) {
+  const token = side === "buy" ? state.deploy.cUSDC : state.deploy.cWBNB;
+  const symbol = side === "buy" ? "cUSDC" : "cWBNB";
+  const mintStep = side === "buy" ? "1. MINT 2,000 cUSDC" : "2. MINT 5 cWBNB";
+  const handle = await state.publicClient.readContract({
+    address: token,
+    abi: WRAPPER_ABI,
+    functionName: "confidentialBalanceOf",
+    args: [state.account],
+  });
+  let balance = 0n;
+  if (!isZeroHandle(handle)) {
+    setBanner("Checking your encrypted balance. Your wallet may ask for one signature (no gas)…");
+    const sdk = getZamaSdk();
+    await sdk.permits.grantPermit([state.deploy.cUSDC, state.deploy.cWBNB, state.deploy.vault]);
+    const vals = await sdk.decryption.decryptValues([{ encryptedValue: handle, contractAddress: token }]);
+    balance = BigInt(vals[handle] ?? 0n);
+  }
+  if (balance < needE6) {
+    throw new Error(
+      `Not enough ${symbol}: this order needs ${fmtE6(needE6, 6)}, your balance is ${fmtE6(balance, 6)}. Lower the amount or click "${mintStep}".`
+    );
   }
 }
 
@@ -384,7 +401,7 @@ function updateComposerUI() {
   const twapWrap = $("twap-slices-wrap");
   const twapHint = $("twap-total-hint");
   const quickPills = $("quick-amounts");
-  const slicesVal = Math.max(2, Math.min(16, Number($("input-slices")?.value || 4)));
+  const slicesVal = Math.max(2, Math.min(16, Math.floor(Number($("input-slices")?.value) || 4)));
   const priceUsd = state.priceE6 / 1e6;
 
   twapWrap.classList.toggle("hidden", state.mode !== "twap");
@@ -413,6 +430,13 @@ function updateComposerUI() {
     amtInput.disabled = true;
     estEl.textContent = "Encrypts (0 cUSDC, 0 cWBNB): identical BscScan footprint to BUY/SELL";
     twapHint.textContent = `Cover-traffic TWAP across ${slicesVal} epochs (0 tokens spent)`;
+  }
+
+  const quorumHint = $("quorum-hint");
+  if (quorumHint) {
+    const subs = state.currentEpochSubs;
+    const k = state.currentEpochMinQuorum;
+    quorumHint.textContent = `Epoch #${state.currentEpochId} has ${subs} submission${subs === 1 ? "" : "s"}. It settles only with ${k} or more active wallets (decoys don't count). Otherwise everyone gets a full refund.`;
   }
 
   const btn = $("btn-submit-intent");
@@ -496,9 +520,11 @@ async function handleSubmitIntent() {
     const scaled = BigInt(Math.round(rawNum * 1e6));
     const buyUsdc = state.side === "buy" ? scaled : 0n;
     const sellWbnb = state.side === "sell" ? scaled : 0n;
+    const slices = state.mode === "twap" ? Math.max(2, Math.min(16, Math.floor(Number($("input-slices").value) || 4))) : 1;
+    if (state.side !== "decoy") await requireBalance(state.side, scaled * BigInt(slices));
 
     setBanner("Generating FHE ciphertexts & ZKPoK in browser via Zama SDK…");
-    const sdk = getZamaSdk(true);
+    const sdk = getZamaSdk();
     const { encryptedValues, inputProof } = await sdk.encrypt({
       values: [
         { value: buyUsdc, type: "euint64" },
@@ -521,7 +547,6 @@ async function handleSubmitIntent() {
         "ok"
       );
     } else {
-      const slices = Math.max(2, Math.min(16, Number($("input-slices").value || 4)));
       const rec = await sendTx(`Creating ${slices}-epoch encrypted TWAP schedule`, {
         address: state.deploy.vault,
         abi: VAULT_ABI,
@@ -552,9 +577,14 @@ async function handleCloseEpoch() {
       functionName: "closeEpoch",
       args: [epId],
     });
-    setBanner(`Epoch #${state.inspectedEpochId} closed for Zama KMS public decryption (${txLink(rec.transactionHash)}). Next epoch auto-opened.`, "ok");
     await refreshChainState();
     await loadInspectedEpoch(state.inspectedEpochId);
+    setBanner(
+      state.inspectedEpoch?.status === 3
+        ? `Epoch #${state.inspectedEpochId} closed below quorum (${txLink(rec.transactionHash)}). Skip step 2 and claim your full refund.`
+        : `Epoch #${state.inspectedEpochId} closed for Zama KMS public decryption (${txLink(rec.transactionHash)}). Next epoch auto-opened.`,
+      "ok"
+    );
   } catch (err) {
     setBanner(`closeEpoch failed: ${err.shortMessage || err.message}`, "err");
   } finally {
@@ -576,7 +606,7 @@ async function handleFinalizeEpoch() {
 
     setBanner("Requesting threshold public decryption proof from Zama Testnet KMS relayer…");
     const t0 = Date.now();
-    const sdk = getZamaSdk(false);
+    const sdk = getZamaSdk();
     const { clearValues, abiEncodedClearValues, decryptionProof } = await sdk.decryption.decryptPublicValues([...handles]);
     const ms = Date.now() - t0;
 
@@ -590,9 +620,14 @@ async function handleFinalizeEpoch() {
       functionName: "finalizeEpoch",
       args: [epId, abiEncodedClearValues, decryptionProof],
     });
-    setBanner(`Epoch #${state.inspectedEpochId} finalized & KMS proof verified on-chain (${txLink(rec.transactionHash)})!`, "ok");
     await refreshChainState();
     await loadInspectedEpoch(state.inspectedEpochId);
+    setBanner(
+      state.inspectedEpoch?.status === 3
+        ? `Epoch #${state.inspectedEpochId}: KMS proof verified, but fewer than ${state.inspectedEpoch.minQuorum} wallets were active (${txLink(rec.transactionHash)}). Claim your full refund.`
+        : `Epoch #${state.inspectedEpochId} finalized & KMS proof verified on-chain (${txLink(rec.transactionHash)})!`,
+      "ok"
+    );
   } catch (err) {
     setBanner(`finalizeEpoch failed: ${err.shortMessage || err.message}`, "err");
   } finally {
@@ -622,6 +657,7 @@ async function handleClaimEpoch() {
 
 async function handleLoadReceiptHandles() {
   if (!state.deploy) return;
+  state.lastReceiptHandles = null;
   const epId = Number($("receipt-epoch-id").value || 1);
   const trader = ($("receipt-trader-addr").value || state.account || "").trim();
   const box = $("receipt-output");
@@ -655,9 +691,9 @@ async function handleLoadReceiptHandles() {
 
 async function handleUserDecrypt() {
   if (state.busy || !state.account || !state.deploy) return;
-  if (!state.lastReceiptHandles || !state.lastReceiptHandles.initialized) {
-    await handleLoadReceiptHandles();
-  }
+  // Always re-read: the epoch, the address or the claim may have changed since the last read
+  state.lastReceiptHandles = null;
+  await handleLoadReceiptHandles();
   const h = state.lastReceiptHandles;
   if (!h || !h.initialized) {
     setBanner("No position found for that trader and epoch.", "err");
@@ -667,7 +703,7 @@ async function handleUserDecrypt() {
   state.busy = true;
   try {
     setBanner("Sign EIP-712 permit in your wallet to decrypt authorized handles via Zama KMS…");
-    const sdk = getZamaSdk(true);
+    const sdk = getZamaSdk();
     const items = [
       { encryptedValue: h.hBuy, contractAddress: state.deploy.vault },
       { encryptedValue: h.hSell, contractAddress: state.deploy.vault },
@@ -755,7 +791,17 @@ function updateEpochActionButtons() {
   const elapsed = nowSec >= Number(ep.closesAt) + 2;
   if (btnClose) btnClose.disabled = !hasWallet || status !== 0 || !elapsed;
   if (btnFin) btnFin.disabled = !hasWallet || status !== 1;
-  if (btnClaim) btnClaim.disabled = !hasWallet || (status !== 2 && status !== 3);
+  const pos = state.inspectedPosition;
+  if (btnClaim) {
+    const settled = status === 2 || status === 3;
+    btnClaim.disabled = !hasWallet || !settled || !pos?.initialized || pos.claimed;
+    btnClaim.textContent =
+      hasWallet && pos?.claimed
+        ? "3. ALREADY CLAIMED"
+        : hasWallet && settled && pos && !pos.initialized
+          ? "3. NOTHING TO CLAIM"
+          : "3. CLAIM FILL / REFUND";
+  }
 }
 
 async function loadInspectedEpoch(epochId) {
@@ -774,7 +820,7 @@ async function loadInspectedEpoch(epochId) {
   }
 
   try {
-    const [sum, ciph] = await Promise.all([
+    const [sum, ciph, pos] = await Promise.all([
       state.publicClient.readContract({
         address: state.deploy.vault,
         abi: VAULT_ABI,
@@ -787,6 +833,14 @@ async function loadInspectedEpoch(epochId) {
         functionName: "getEpochCiphertexts",
         args: [BigInt(state.inspectedEpochId)],
       }),
+      state.account
+        ? state.publicClient.readContract({
+            address: state.deploy.vault,
+            abi: VAULT_ABI,
+            functionName: "getPositionHandles",
+            args: [BigInt(state.inspectedEpochId), state.account],
+          })
+        : null,
     ]);
 
     if (seq !== state.epochLoadSeq) return;
@@ -806,6 +860,7 @@ async function loadInspectedEpoch(epochId) {
       reserveWbnbPaid: Number(sum[11]),
     };
     state.inspectedEpoch = ep;
+    state.inspectedPosition = pos ? { initialized: pos[0], claimed: pos[1] } : null;
     updateEpochStepper(ep.status);
 
     const statusLabel = EPOCH_STATUS_LABELS[ep.status] || `Status ${ep.status}`;
@@ -849,8 +904,8 @@ async function loadSchedules() {
     const total = Math.max(0, nextId - 1);
     const badge = $("schedule-count-badge");
     if (badge) {
-      badge.textContent = `${total} LIVE ON-CHAIN`;
-      badge.className = total > 0 ? "dsp-tag tag-ok mono" : "dsp-tag tag-warn mono";
+      badge.textContent = "0 ACTIVE";
+      badge.className = "dsp-tag tag-warn mono";
     }
 
     if (total === 0) {
@@ -860,6 +915,7 @@ async function loadSchedules() {
 
     const start = Math.max(1, total - 5);
     const cards = [];
+    let activeCount = 0;
     for (let id = total; id >= start; id--) {
       const sc = await state.publicClient.readContract({
         address: state.deploy.vault,
@@ -869,6 +925,7 @@ async function loadSchedules() {
       });
       const owner = sc[0];
       const active = sc[1];
+      if (active) activeCount++;
       const totalSlices = Number(sc[2]);
       const execSlices = Number(sc[3]);
       const nextEpochId = Number(sc[4]);
@@ -891,7 +948,7 @@ async function loadSchedules() {
           </div>
           <div class="sched-actions">
             <span class="${active ? (due ? "text-sell" : "text-buy") : "text-dim"}">
-              ${active ? (due ? "DUE NOW · READY TO DRIP" : `ACTIVE · READY EP #${nextEpochId}`) : "COMPLETED / CANCELLED"}
+              ${active ? (due ? (state.account ? "DUE NOW · READY TO DRIP" : "DUE NOW · CONNECT TO DRIP") : `ACTIVE · READY EP #${nextEpochId}`) : "COMPLETED / CANCELLED"}
             </span>
             <div>
               ${
@@ -911,6 +968,10 @@ async function loadSchedules() {
     }
 
     wrap.innerHTML = cards.join("");
+    if (badge) {
+      badge.textContent = total > cards.length ? `${activeCount} ACTIVE IN LATEST ${cards.length}` : `${activeCount} ACTIVE / ${total} TOTAL`;
+      badge.className = activeCount > 0 ? "dsp-tag tag-ok mono" : "dsp-tag tag-warn mono";
+    }
 
     wrap.querySelectorAll("[data-drip-id]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -924,6 +985,7 @@ async function loadSchedules() {
             args: [BigInt(btn.dataset.dripId)],
           });
           setBanner(`TWAP slice dripped into Epoch #${state.currentEpochId} (${txLink(rec.transactionHash)}).`, "ok");
+          await refreshChainState();
           await loadSchedules();
           await loadInspectedEpoch(state.currentEpochId);
         } catch (err) {
@@ -989,6 +1051,7 @@ async function refreshChainState() {
     state.chainClockOffset = Number(latestBlock.timestamp) - Math.floor(Date.now() / 1000);
     state.priceE6 = Number(oracleData[0]);
     state.isChainlinkLive = Boolean(oracleData[2]);
+    const epochMoved = state.currentEpochId !== Number(currId);
     state.currentEpochId = Number(currId);
 
     const currSummary = await state.publicClient.readContract({
@@ -998,8 +1061,17 @@ async function refreshChainState() {
       args: [currId],
     });
     state.currentEpochClosesAt = Number(currSummary[2]);
+    state.currentEpochSubs = Number(currSummary[5]);
+    state.currentEpochMinQuorum = Number(currSummary[6]) || state.currentEpochMinQuorum;
+    if (!state.amountTouched && state.side === "buy") $("input-amount").value = (state.priceE6 / 1e6).toFixed(2);
 
-    $("top-price").textContent = `$${fmtE6(state.priceE6, 2)}`;
+    $("top-price").textContent = `$${fmtE6(state.priceE6, 2)}${state.isChainlinkLive ? "" : " (FALLBACK)"}`;
+    $("top-price").classList.toggle("text-danger", !state.isChainlinkLive);
+    const oracleSource = $("oracle-source");
+    if (oracleSource) {
+      oracleSource.textContent = state.isChainlinkLive ? "Chainlink BNB/USD (live)" : "Fallback price, Chainlink is stale";
+      oracleSource.className = state.isChainlinkLive ? "" : "text-danger";
+    }
     $("top-epoch").textContent = `#${state.currentEpochId}`;
     $("top-reserve").textContent = `${fmtE6(availUsdc, 0)} cUSDC · ${fmtE6(availWbnb, 1)} cWBNB`;
     if ($("analyzer-epoch-tag")) $("analyzer-epoch-tag").textContent = `EPOCH #${state.currentEpochId}`;
@@ -1009,6 +1081,7 @@ async function refreshChainState() {
 
     updateComposerUI();
     updateCountdown();
+    if (epochMoved) await loadSchedules();
   } catch (err) {
     console.warn("Chain refresh warning:", err);
   }
@@ -1018,7 +1091,7 @@ function updateCountdown() {
   const el = $("top-timer");
   if (!el || !state.currentEpochClosesAt) return;
   const rem = state.currentEpochClosesAt - chainNowSec();
-  el.textContent = rem > 0 ? `${rem}s` : "READY";
+  el.textContent = rem > 0 ? `${rem}s LEFT` : "READY TO CLOSE";
   updateEpochActionButtons();
 }
 
@@ -1260,6 +1333,7 @@ function wireEvents() {
   document.querySelectorAll("[data-bnb-eq]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const bnb = Number(btn.dataset.bnbEq);
+      state.amountTouched = true;
       if (state.side === "buy") {
         $("input-amount").value = (bnb * (state.priceE6 / 1e6)).toFixed(2);
       } else if (state.side === "sell") {
@@ -1287,13 +1361,17 @@ function wireEvents() {
     btn.addEventListener("click", () => {
       state.side = btn.dataset.side;
       document.querySelectorAll("[data-side]").forEach((b) => b.classList.toggle("active", b === btn));
+      state.amountTouched = false;
       if (state.side === "buy") $("input-amount").value = (state.priceE6 / 1e6).toFixed(2);
       if (state.side === "sell") $("input-amount").value = "1.00";
       updateComposerUI();
     });
   });
 
-  $("input-amount")?.addEventListener("input", updateComposerUI);
+  $("input-amount")?.addEventListener("input", () => {
+    state.amountTouched = true;
+    updateComposerUI();
+  });
   $("input-slices")?.addEventListener("input", updateComposerUI);
 
   $("btn-connect")?.addEventListener("click", connectWallet);
@@ -1320,6 +1398,8 @@ function wireEvents() {
     window.ethereum.on("accountsChanged", async (accs) => {
       bindWalletAccount(accs?.[0] || null);
       await refreshWalletReadiness();
+      await loadSchedules();
+      await loadInspectedEpoch(state.inspectedEpochId);
     });
     window.ethereum.on("chainChanged", () => {
       state.zamaSdk = null;
@@ -1362,6 +1442,8 @@ async function bootstrap() {
       if (accs?.[0]) {
         bindWalletAccount(accs[0]);
         await refreshWalletReadiness();
+        await loadSchedules();
+        await loadInspectedEpoch(state.inspectedEpochId);
       }
     } catch {
       // Ignore silent account check errors

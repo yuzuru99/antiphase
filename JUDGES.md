@@ -10,9 +10,9 @@ Everything below is **live on BNB Smart Chain Testnet (Chain ID 97)**, verified 
 2. Confirm the top telemetry bar reads live BSC Testnet state directly from on-chain RPC:
    - Live **Chainlink `BNB/USD`** price from `AntiphasePriceOracle` (`0x54F5dE5A188A8254aa47d4A18f4572eB00983e0E`)
    - Live active **Epoch ID**, countdown timer, and **Reserve** inventory
-3. Drag the **Antiphase Interference Monitor** sliders or click `100% Antiphase Match`, `Partial CoW + Reserve`, and `Sybil Probe Blocked` to see how opposing encrypted BUY/SELL TWAP waves cancel to `0.00` public residual before reaching external liquidity.
-4. Click the **`Live Chain 97 Proofs`** tab to inspect all live multi-wallet BSC Testnet transactions, exact on-chain gas/log parity across BUY/SELL/DECOY, and Foundry HCU measurements.
-5. Click the **`Contracts & Security`** tab for direct **Sourcify Exact Match** and **BscScan Testnet** links to all 5 deployed contracts.
+3. Drag the **Antiphase Signal Analyzer** sliders or click `EP #1 · 100% COW`, `EP #2 · PARTIAL`, and `EP #3 · SYBIL` to see how opposing encrypted BUY/SELL TWAP waves cancel to `0.00` public residual before reaching external liquidity.
+4. Click the **`Proofs`** tab to inspect all live multi-wallet BSC Testnet transactions, exact on-chain gas/log parity across BUY/SELL/DECOY, and Foundry HCU measurements.
+5. Click the **`Contracts`** tab for direct **Sourcify Exact Match** and **BscScan Testnet** links to all 5 deployed contracts.
 
 ---
 
@@ -48,7 +48,7 @@ Oracle snapshot at execution: **Chainlink `BNB/USD` = `$463.427827`** (`isChainl
   - `finalizeEpoch(3)` (Aborted): [`0xcf95bc05…519a0e2`](https://testnet.bscscan.com/tx/0xcf95bc055ca894ae86d92c8090ee8eb7eb992674675b2837559114105519a0e2)
   - Alice 100% encrypted refund: [`0x00aab5bd…9c90908c9`](https://testnet.bscscan.com/tx/0x00aab5bd1658edfc71d843f38cd4166b11ba8dbb4acfcb6415cc5f19c90908c9)
 
-### Live Multi-Epoch Encrypted TWAP Schedules (Active in Epoch #4)
+### Live Multi-Epoch Encrypted TWAP Schedules (slice 1 executed in Epoch #4)
 - **Schedule #1 (4-Epoch BUY TWAP, `0.5` BNB eq / slice):** [`0x9843c2af…10818312`](https://testnet.bscscan.com/tx/0x9843c2af3d183dac68c34d70f7e5d5434d83009ff25dbecf7da5797c10818312)
 - **Schedule #2 (4-Epoch SELL TWAP, `0.5` cWBNB / slice):** [`0x3b170cb7…3ca6f406`](https://testnet.bscscan.com/tx/0x3b170cb7c0569cd0d1dd0a66e866db2258225ae9c2aa1867b00d2b573ca6f406)
 - **Permissionless Slice 1 Drips into Epoch #4:** [`0x3876a11d…3d95673`](https://testnet.bscscan.com/tx/0x3876a11d1c0c0ebf8871b2b4800b8765bc17e9a9f74205b38ce43ed573d95673) · [`0x678549b7…18f13196`](https://testnet.bscscan.com/tx/0x678549b7355c914830261dd58f38ea006acf39e3aaa26332feac6f2218f13196)
@@ -58,13 +58,14 @@ Oracle snapshot at execution: **Chainlink `BNB/USD` = `$463.427827`** (`isChainl
 ## 3. Interactive Testnet Walkthrough with MetaMask / Rabby (2 Minutes)
 
 1. Connect a wallet on **BSC Testnet (Chain ID 97)** (the app offers 1-click network switching).
-2. Click the 3 one-click setup buttons in the **BSC Testnet Setup** bar:
-   - `1. Mint & Wrap 2,000 cUSDC` (mints Zama official `USDCMock` and wraps into official `cUSDCMock`)
-   - `2. Mint & Wrap 5 cWBNB` (mints `WBNBMock` and wraps into `ConfidentialWBNB`)
-   - `3. Authorize Vault Operator` (`setOperator` on both ERC-7984 tokens)
+2. Click the 3 one-click setup buttons in the **Testnet ERC-7984 Readiness** bar:
+   - `1. MINT 2,000 cUSDC` (mints Zama official `USDCMock` and wraps into official `cUSDCMock`)
+   - `2. MINT 5 cWBNB` (mints `WBNBMock` and wraps into `ConfidentialWBNB`)
+   - `3. APPROVE OPERATOR` (`setOperator` on both ERC-7984 tokens)
 3. Submit a `BUY`, `SELL`, or `DECOY (0, 0)` slice (or create a multi-epoch `TWAP Schedule`) — encryption runs directly in your browser via `@zama-fhe/sdk@3.10.0`.
-4. After the 45-second epoch elapses, click `1. Close Elapsed Epoch`, `2. Fetch Zama KMS Proof & Finalize`, and `3. Claim Encrypted Fill / Refund`.
-5. Open **`Receipts & Audit ACL`** to sign an EIP-712 permit and decrypt your private receipt or grant scoped single-epoch access to an auditor wallet.
+4. After the 45-second epoch elapses, click `1. CLOSE EPOCH`, `2. FETCH KMS PROOF & FINALIZE`, and `3. CLAIM FILL / REFUND`.
+   - **Testing alone?** An epoch settles only with 2 or more active wallets. Click `EXECUTE SLICE` on a due schedule to add active wallets, or submit from a second wallet. A single order is refunded in full (`Aborted`), and step 2 is skipped if nobody else submitted.
+5. Open **`Audit`** to sign an EIP-712 permit and decrypt your private receipt or grant scoped single-epoch access to an auditor wallet.
 
 ---
 

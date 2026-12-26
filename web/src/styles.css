@@ -269,6 +269,13 @@ body {
   border-color: var(--text);
 }
 
+.btn-white:disabled {
+  background: transparent;
+  color: var(--text-muted);
+  border-color: var(--border-strong);
+  opacity: 0.6;
+}
+
 .btn-white:hover:not(:disabled) {
   background: #ffffff;
 }
@@ -1584,5 +1591,23 @@ body {
   .sched-actions,
   .spec-row {
     flex-wrap: wrap;
+  }
+}
+
+#quorum-hint {
+  margin: 8px 0 0;
+  line-height: 1.5;
+}
+
+@media (max-width: 540px) {
+  .sc-table {
+    font-size: 9px;
+  }
+
+  .sc-table th,
+  .sc-table td {
+    padding-inline: 3px;
+    letter-spacing: 0;
+    white-space: normal;
   }
 }
