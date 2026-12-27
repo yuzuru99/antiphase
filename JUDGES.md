@@ -68,9 +68,10 @@ Everything below is **live on BNB Smart Chain Testnet (Chain ID 97)**, verified 
    - `2. MINT 5 cWBNB` (sets exact 5 WBNBMock allowance before wrapping into `ConfidentialWBNB`)
    - `3. APPROVE 30D OP` (30-day bounded operator approval for the pinned Vault, revocable anytime with `REVOKE OP`)
 3. If the current 90-second epoch window has elapsed, click **`CLOSE ELAPSED EPOCH`** to rotate cleanly into a fresh 90-second open epoch (epochs closed more than `10 minutes` past `closesAt` auto-abort cleanly for 100% refunds).
-4. Submit a `BUY` (`>= $10` cumulative for active quorum), `SELL` (`>= 0.02 cWBNB` cumulative), or `DECOY (0, 0)` slice — both browser balance preflight and on-chain execution are side-independent.
-5. **Testing alone?** Click `EXECUTE SLICE` on Schedule `#1` or `#2` (if slices remain) to satisfy `k >= 2` quorum, then after the 90s deadline (within the 10m close grace) click `1. CLOSE EPOCH`, `2. FINALIZE KMS`, and `3. CLAIM / REFUND`.
-6. Open **`Audit`** to sign an EIP-712 permit and decrypt your private receipt, verify `AUDITOR ACL: CURRENT`, or grant/refresh scoped single-epoch access to a non-zero auditor address.
+4. Submit a `BUY` (`>= $10` cumulative for active quorum), `SELL` (`>= 0.02 cWBNB` cumulative), or `DECOY (0, 0)` slice — both browser balance preflight and on-chain execution are side-independent. Browser encryption takes roughly `20-35s` plus wallet prompts, so start right after the new epoch opens.
+5. **Testing alone? Get an exact 100% internal cross:** choose `BUY`, click the **`0.5`** quick amount, submit, then click `EXECUTE SLICE` on **Schedule `#2`** (`SELL 0.5 cWBNB`) before the 90s timer ends. This satisfies `k >= 2`, and both net residual fields read `0.000000` (the Reserve is not touched) as long as the Chainlink price does not move before close. Schedule `#1` is also a `BUY`, so pairing it with your `BUY` meets quorum but is filled by the Reserve instead of crossing.
+6. After the 90s deadline (within the 10m close grace) click `1. CLOSE EPOCH`, `2. FINALIZE KMS`, and `3. CLAIM / REFUND`. If you missed the window and were the only active wallet, the epoch aborts and `3. CLAIM / REFUND` returns 100% of your order.
+7. Open **`Audit`** to sign an EIP-712 permit and decrypt your private receipt, verify `AUDITOR ACL: CURRENT`, or grant/refresh scoped single-epoch access to a non-zero auditor address.
 
 ---
 
