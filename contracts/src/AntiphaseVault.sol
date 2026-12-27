@@ -4,6 +4,7 @@ pragma solidity ^0.8.28;
 import {FHE, ebool, euint32, euint64, externalEuint64} from "@fhevm/solidity/lib/FHE.sol";
 import {ZamaMultiChainConfig} from "@fhevm/solidity/config/ZamaConfig.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IERC7984} from "@openzeppelin/confidential-contracts/interfaces/IERC7984.sol";
 import {AntiphasePriceOracle} from "./AntiphasePriceOracle.sol";
@@ -11,23 +12,22 @@ import {AntiphaseReserve} from "./AntiphaseReserve.sol";
 
 /// @title AntiphaseVault
 /// @notice Confidential FHE CoW Batch TWAP/DCA Vault on BNB Smart Chain powered by Zama FHEVM & ERC-7984.
-/// @dev Opposing encrypted BUY (cUSDC -> cWBNB) and SELL (cWBNB -> cUSDC) intents & recurring TWAP/DCA slices
-///      cancel homomorphically inside Zama FHE at the live Chainlink BNB/USD oracle price before reaching external
-///      liquidity. Key security & privacy properties:
-///      1. Constant-path submitIntent & claim: BUY, SELL, and DECOY (0,0) share identical control flow, events,
-///         gas profile, and HCU profile once token handles are initialized.
-///      2. Anti-grief custody accounting: always records the actual returned handle from ERC-7984 transfers.
-///      3. Sybil-resistant encrypted quorum: tracks distinct active non-zero participant addresses inside FHE;
-///         decoy wallets cannot force single-order decryption.
-///      4. Minimal public disclosure: ONLY `(quorumMet, maskedNetWbnb, maskedNetUsdc)` are marked publicly
-///         decryptable and verified via `FHE.checkSignatures`; gross volumes & individual directions remain private.
-///      5. Scoped compliance disclosure: `grantAuditAccess` allows a trader to grant read-only ACL access to an
-///         auditor for a single epoch without exposing wallet balances or other epochs.
-contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
+/// @dev Hardened v2.0 invariants:
+///      1. Strict epoch deadline enforcement: `submitIntent` and `executeScheduleSlice` revert once `block.timestamp >= closesAt`.
+///      2. Mandatory live Chainlink clearing: `oracle` and `reserve` are immutable; `closeEpoch` requires a live fresh
+///         Chainlink round (`<= 1 hour`); stale oracle triggers permissionless `abortEpochOnStaleOracle` for 100% refunds.
+///      3. Minimum-notional encrypted quorum: counts distinct wallets whose cumulative epoch commitment meets
+///         `minActiveBuyUsdc` or `minActiveSellWbnb`, blocking dust (1-micro-unit) Sybil unmasking.
+///      4. Constant-path `submitIntent` & `claim`: BUY, SELL, and DECOY (0,0) execute identical ERC-7984 dual-leg
+///         control flow, log counts, gas, and HCU profile once token handles are initialized.
+///      5. Overflow-clamped TWAP schedules & scoped single-epoch auditor disclosure (`grantAuditAccess`).
+contract AntiphaseVault is ZamaMultiChainConfig, Ownable2Step, ReentrancyGuard {
     uint64 public constant PRICE_SCALE = 1_000_000;
     uint16 public constant MAX_SCHEDULE_SLICES = 64;
     uint32 public constant MIN_ALLOWED_QUORUM = 2;
     uint32 public constant MIN_EPOCH_DURATION = 10;
+    uint64 public constant MIN_NOTIONAL_USDC = 1_000_000; // $1.00 floor
+    uint64 public constant MIN_NOTIONAL_WBNB = 2_000; // 0.002 WBNB floor
     uint48 public constant DECRYPT_TIMEOUT = 1 hours;
 
     enum EpochStatus {
@@ -45,6 +45,8 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         uint64 clearingPriceE6;
         uint32 submissionCount;
         uint32 minActiveQuorum;
+        uint64 minActiveBuyUsdc;
+        uint64 minActiveSellWbnb;
         euint64 totalBuyUsdc;
         euint64 totalSellWbnb;
         euint32 activeOrderCount;
@@ -82,13 +84,16 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
 
     IERC7984 public immutable cUSDC;
     IERC7984 public immutable cWBNB;
-    AntiphasePriceOracle public oracle;
-    AntiphaseReserve public reserve;
+    AntiphasePriceOracle public immutable oracle;
+    AntiphaseReserve public immutable reserve;
 
     uint32 public epochDuration;
     uint32 public minActiveQuorum;
+    uint64 public minActiveBuyUsdc;
+    uint64 public minActiveSellWbnb;
     uint256 public currentEpochId;
     uint256 public nextScheduleId = 1;
+    uint256 public decryptingEpochCount;
 
     mapping(uint256 epochId => Epoch) internal _epochs;
     mapping(uint256 epochId => mapping(address trader => EpochPosition)) public positions;
@@ -97,12 +102,17 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
 
     error InvalidAddress();
     error InvalidConfig();
+    error InvalidEpoch(uint256 epochId);
     error EpochNotOpen(uint256 epochId);
+    error EpochSubmissionWindowClosed(uint256 epochId, uint48 closesAt);
     error EpochStillOpen(uint256 epochId, uint48 closesAt);
     error EpochNotDecrypting(uint256 epochId);
     error EpochNotSettled(uint256 epochId);
+    error OracleNotLive();
+    error OracleIsLive();
     error DecryptTimeoutNotReached(uint256 epochId, uint48 unlockAt);
     error InvalidNettingState(uint64 netWbnb, uint64 netUsdc);
+    error ConfidentialTransferFailed();
     error NoPositionInEpoch(uint256 epochId, address trader);
     error AlreadyClaimed(uint256 epochId, address trader);
     error InvalidSliceCount(uint16 totalSlices);
@@ -111,7 +121,14 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
     error SliceNotDueYet(uint256 scheduleId, uint256 nextEpochId, uint256 currentEpochId);
     error NotScheduleOwner(uint256 scheduleId);
 
-    event EpochOpened(uint256 indexed epochId, uint48 openedAt, uint48 closesAt, uint32 minActiveQuorum);
+    event EpochOpened(
+        uint256 indexed epochId,
+        uint48 openedAt,
+        uint48 closesAt,
+        uint32 minActiveQuorum,
+        uint64 minActiveBuyUsdc,
+        uint64 minActiveSellWbnb
+    );
     event IntentSubmitted(uint256 indexed epochId, address indexed trader, uint32 submissionIndex);
     event EpochClosedForDecryption(
         uint256 indexed epochId,
@@ -130,8 +147,18 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         uint64 reserveWbnbPaid
     );
     event EpochAborted(uint256 indexed epochId, uint32 submissionCount);
-    event EpochClaimed(uint256 indexed epochId, address indexed trader);
-    event AuditAccessGranted(uint256 indexed epochId, address indexed trader, address indexed auditor);
+    event EpochClaimed(
+        uint256 indexed epochId,
+        address indexed trader,
+        bytes32 claimedUsdcHandle,
+        bytes32 claimedWbnbHandle
+    );
+    event AuditAccessGranted(
+        uint256 indexed epochId,
+        address indexed trader,
+        address indexed auditor,
+        bool includesClaimedReceipts
+    );
     event TwapScheduleCreated(
         uint256 indexed scheduleId,
         address indexed owner,
@@ -146,7 +173,12 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         uint16 totalSlices
     );
     event TwapScheduleCancelled(uint256 indexed scheduleId, address indexed owner, uint16 slicesExecuted);
-    event VaultParametersUpdated(uint32 epochDuration, uint32 minActiveQuorum, address oracle, address reserve);
+    event VaultParametersUpdated(
+        uint32 epochDuration,
+        uint32 minActiveQuorum,
+        uint64 minActiveBuyUsdc,
+        uint64 minActiveSellWbnb
+    );
 
     constructor(
         address cUSDC_,
@@ -154,7 +186,9 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         address oracle_,
         address reserve_,
         uint32 epochDuration_,
-        uint32 minActiveQuorum_
+        uint32 minActiveQuorum_,
+        uint64 minActiveBuyUsdc_,
+        uint64 minActiveSellWbnb_
     ) Ownable(msg.sender) {
         if (
             cUSDC_ == address(0) ||
@@ -162,7 +196,12 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
             oracle_ == address(0) ||
             reserve_ == address(0)
         ) revert InvalidAddress();
-        if (epochDuration_ < MIN_EPOCH_DURATION || minActiveQuorum_ < MIN_ALLOWED_QUORUM) {
+        if (
+            epochDuration_ < MIN_EPOCH_DURATION ||
+            minActiveQuorum_ < MIN_ALLOWED_QUORUM ||
+            minActiveBuyUsdc_ < MIN_NOTIONAL_USDC ||
+            minActiveSellWbnb_ < MIN_NOTIONAL_WBNB
+        ) {
             revert InvalidConfig();
         }
 
@@ -172,11 +211,13 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         reserve = AntiphaseReserve(reserve_);
         epochDuration = epochDuration_;
         minActiveQuorum = minActiveQuorum_;
+        minActiveBuyUsdc = minActiveBuyUsdc_;
+        minActiveSellWbnb = minActiveSellWbnb_;
 
         _openNextEpoch();
     }
 
-    /// @notice Submits an encrypted BUY, SELL, or DECOY (0, 0) intent into the current open epoch.
+    /// @notice Submits an encrypted BUY, SELL, or DECOY (0, 0) intent strictly before `ep.closesAt`.
     /// @dev Unconditionally transfers both cUSDC and cWBNB (encrypted 0 on the unused leg) and records the
     ///      actual transferred ciphertexts returned by ERC-7984 to prevent over-balance griefing.
     function submitIntent(
@@ -188,6 +229,7 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         if (epochId != currentEpochId) revert EpochNotOpen(epochId);
         Epoch storage ep = _epochs[epochId];
         if (ep.status != EpochStatus.Open) revert EpochNotOpen(epochId);
+        if (block.timestamp >= ep.closesAt) revert EpochSubmissionWindowClosed(epochId, ep.closesAt);
 
         euint64 reqBuy = FHE.fromExternal(encBuyUsdc, inputProof);
         euint64 reqSell = FHE.fromExternal(encSellWbnb, inputProof);
@@ -202,12 +244,8 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
     }
 
     /// @notice Creates a multi-epoch encrypted TWAP/DCA schedule escrowing all slices upfront in ERC-7984.
-    /// @dev BUY, SELL, and DECOY schedules follow an identical constant-path transfer footprint.
-    /// @param encSliceBuyUsdc Encrypted cUSDC per slice (0 for SELL or DECOY schedules).
-    /// @param encSliceSellWbnb Encrypted cWBNB per slice (0 for BUY or DECOY schedules).
-    /// @param inputProof Zama ZKPoK proof for the encrypted input pair.
-    /// @param totalSlices Number of consecutive epochs to drip across (2..64).
-    /// @param startEpochId First epoch eligible for slice execution (>= currentEpochId).
+    /// @dev Clamps each encrypted slice to `type(uint64).max / totalSlices` prior to `FHE.mul` so 64-bit wraparound
+    ///      cannot occur, while preserving identical constant-path execution across BUY, SELL, and DECOY.
     function createSchedule(
         externalEuint64 encSliceBuyUsdc,
         externalEuint64 encSliceSellWbnb,
@@ -218,17 +256,22 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         if (totalSlices < 2 || totalSlices > MAX_SCHEDULE_SLICES) revert InvalidSliceCount(totalSlices);
         if (startEpochId < currentEpochId) revert InvalidStartEpoch(startEpochId, currentEpochId);
 
-        euint64 reqSliceBuy = FHE.fromExternal(encSliceBuyUsdc, inputProof);
-        euint64 reqSliceSell = FHE.fromExternal(encSliceSellWbnb, inputProof);
+        euint64 actualTotalBuy;
+        euint64 actualTotalSell;
+        {
+            euint64 maxSafeSlice = FHE.asEuint64(type(uint64).max / uint64(totalSlices));
+            euint64 reqSliceBuy = FHE.min(FHE.fromExternal(encSliceBuyUsdc, inputProof), maxSafeSlice);
+            euint64 reqSliceSell = FHE.min(FHE.fromExternal(encSliceSellWbnb, inputProof), maxSafeSlice);
 
-        euint64 totalBuyReq = FHE.mul(reqSliceBuy, uint64(totalSlices));
-        euint64 totalSellReq = FHE.mul(reqSliceSell, uint64(totalSlices));
+            euint64 totalBuyReq = FHE.mul(reqSliceBuy, uint64(totalSlices));
+            euint64 totalSellReq = FHE.mul(reqSliceSell, uint64(totalSlices));
 
-        FHE.allowTransient(totalBuyReq, address(cUSDC));
-        FHE.allowTransient(totalSellReq, address(cWBNB));
+            FHE.allowTransient(totalBuyReq, address(cUSDC));
+            FHE.allowTransient(totalSellReq, address(cWBNB));
 
-        euint64 actualTotalBuy = cUSDC.confidentialTransferFrom(msg.sender, address(this), totalBuyReq);
-        euint64 actualTotalSell = cWBNB.confidentialTransferFrom(msg.sender, address(this), totalSellReq);
+            actualTotalBuy = cUSDC.confidentialTransferFrom(msg.sender, address(this), totalBuyReq);
+            actualTotalSell = cWBNB.confidentialTransferFrom(msg.sender, address(this), totalSellReq);
+        }
 
         // Derive guaranteed-solvent per-slice amounts from actual escrowed balances
         euint64 actualSliceBuy = FHE.div(actualTotalBuy, uint64(totalSlices));
@@ -259,7 +302,7 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         emit TwapScheduleCreated(scheduleId, msg.sender, totalSlices, startEpochId);
     }
 
-    /// @notice Permissionlessly drips the next due encrypted slice of a TWAP/DCA schedule into `currentEpochId`.
+    /// @notice Permissionlessly drips the next due encrypted slice into `currentEpochId` strictly before `closesAt`.
     function executeScheduleSlice(uint256 scheduleId) external nonReentrant {
         TwapSchedule storage sc = schedules[scheduleId];
         if (!sc.active || sc.slicesExecuted >= sc.totalSlices) revert ScheduleNotActive(scheduleId);
@@ -269,6 +312,7 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
 
         Epoch storage ep = _epochs[epId];
         if (ep.status != EpochStatus.Open) revert EpochNotOpen(epId);
+        if (block.timestamp >= ep.closesAt) revert EpochSubmissionWindowClosed(epId, ep.closesAt);
 
         euint64 dripBuy = FHE.min(sc.sliceBuyUsdc, sc.remainingBuyUsdc);
         euint64 dripSell = FHE.min(sc.sliceSellWbnb, sc.remainingSellWbnb);
@@ -287,7 +331,6 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
             sc.remainingSellWbnb = zero64;
             FHE.allowThis(zero64);
 
-            // Return any integer division dust (< totalSlices micro-units) unconditionally
             FHE.allowTransient(nextRemBuy, address(cUSDC));
             FHE.allowTransient(nextRemSell, address(cWBNB));
             cUSDC.confidentialTransfer(sc.owner, nextRemBuy);
@@ -330,8 +373,9 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
     }
 
     /// @notice Closes an elapsed epoch, executes homomorphic CoW netting + quorum masking, and opens the next epoch.
-    /// @dev Only `(quorumMet, maskedNetWbnb, maskedNetUsdc)` are marked publicly decryptable.
+    /// @dev Requires a live, fresh Chainlink price (`<= 1 hour`). Never settles on fallback or stale data.
     function closeEpoch(uint256 epochId) external nonReentrant {
+        if (epochId == 0 || epochId > currentEpochId) revert InvalidEpoch(epochId);
         Epoch storage ep = _epochs[epochId];
         if (ep.status != EpochStatus.Open) revert EpochNotOpen(epochId);
         if (block.timestamp < ep.closesAt) revert EpochStillOpen(epochId, ep.closesAt);
@@ -348,10 +392,13 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
             return;
         }
 
-        (uint64 priceE6,,) = oracle.getPriceE6();
+        (uint64 priceE6,, bool isChainlinkLive) = oracle.getPriceE6();
+        if (!isChainlinkLive || priceE6 == 0) revert OracleNotLive();
+
         ep.clearingPriceE6 = priceE6;
         ep.closedAt = uint48(block.timestamp);
         ep.status = EpochStatus.Decrypting;
+        decryptingEpochCount += 1;
 
         euint64 zero64 = FHE.asEuint64(0);
         euint64 neededWbnb = FHE.mulDiv(ep.totalBuyUsdc, PRICE_SCALE, priceE6);
@@ -363,10 +410,10 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         euint64 rawNetWbnb = FHE.select(isNetBuy, FHE.sub(neededWbnb, ep.totalSellWbnb), zero64);
         euint64 rawNetUsdc = FHE.select(isNetSell, FHE.sub(neededUsdc, ep.totalBuyUsdc), zero64);
 
-        // Sybil-proof encrypted quorum check over distinct non-zero participant addresses
+        // Thresholded encrypted quorum check over distinct wallets meeting minimum notional
         ebool quorumMet = FHE.ge(ep.activeOrderCount, ep.minActiveQuorum);
 
-        // Mask net imbalance to 0 whenever encrypted quorum fails (blocks single-order probing!)
+        // Mask net imbalance to 0 whenever encrypted quorum fails (blocks single-order & dust probing!)
         euint64 maskedNetWbnb = FHE.select(quorumMet, rawNetWbnb, zero64);
         euint64 maskedNetUsdc = FHE.select(quorumMet, rawNetUsdc, zero64);
 
@@ -392,14 +439,33 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         );
     }
 
+    /// @notice Permissionless escape hatch if the Chainlink feed goes stale after an epoch's deadline.
+    /// @dev Rotates to a new epoch and aborts the stale epoch for 100% encrypted refunds instead of settling at a stale price.
+    function abortEpochOnStaleOracle(uint256 epochId) external nonReentrant {
+        if (epochId == 0 || epochId > currentEpochId) revert InvalidEpoch(epochId);
+        Epoch storage ep = _epochs[epochId];
+        if (ep.status != EpochStatus.Open) revert EpochNotOpen(epochId);
+        if (block.timestamp < ep.closesAt) revert EpochStillOpen(epochId, ep.closesAt);
+
+        (bool ok,,) = oracle.tryGetPriceE6();
+        if (ok) revert OracleIsLive();
+
+        if (epochId == currentEpochId) {
+            _openNextEpoch();
+        }
+
+        ep.status = EpochStatus.Aborted;
+        ep.closedAt = uint48(block.timestamp);
+        emit EpochAborted(epochId, ep.submissionCount);
+    }
+
     /// @notice Verifies Zama KMS threshold decryption signatures and settles ONLY the post-netting residual.
-    /// @dev When `netWbnbFromReserve == 0 && netUsdcFromReserve == 0` (100% Antiphase CoW match), zero tokens
-    ///      move between AntiphaseVault and AntiphaseReserve.
     function finalizeEpoch(
         uint256 epochId,
         bytes calldata abiEncodedCleartexts,
         bytes calldata decryptionProof
     ) external nonReentrant {
+        if (epochId == 0 || epochId > currentEpochId) revert InvalidEpoch(epochId);
         Epoch storage ep = _epochs[epochId];
         if (ep.status != EpochStatus.Decrypting) revert EpochNotDecrypting(epochId);
 
@@ -414,6 +480,7 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
             abi.decode(abiEncodedCleartexts, (bool, uint64, uint64));
 
         ep.quorumMet = quorumMet;
+        decryptingEpochCount -= 1;
 
         if (!quorumMet) {
             ep.status = EpochStatus.Aborted;
@@ -436,8 +503,10 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
             ep.reserveUsdcPaid = payUsdc;
             euint64 encPayUsdc = FHE.asEuint64(payUsdc);
             FHE.allowTransient(encPayUsdc, address(cUSDC));
-            cUSDC.confidentialTransfer(address(reserve), encPayUsdc);
-            reserve.settleNetBuy(payUsdc, netWbnbFromReserve);
+            euint64 paid = cUSDC.confidentialTransfer(address(reserve), encPayUsdc);
+            if (euint64.unwrap(paid) == bytes32(0)) revert ConfidentialTransferFailed();
+            euint64 receivedWbnb = reserve.settleNetBuy(payUsdc, netWbnbFromReserve);
+            if (euint64.unwrap(receivedWbnb) == bytes32(0)) revert ConfidentialTransferFailed();
         } else if (netUsdcFromReserve > 0) {
             uint64 payWbnb = uint64(
                 (uint256(netUsdcFromReserve) * PRICE_SCALE + uint256(ep.clearingPriceE6) - 1) /
@@ -446,8 +515,10 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
             ep.reserveWbnbPaid = payWbnb;
             euint64 encPayWbnb = FHE.asEuint64(payWbnb);
             FHE.allowTransient(encPayWbnb, address(cWBNB));
-            cWBNB.confidentialTransfer(address(reserve), encPayWbnb);
-            reserve.settleNetSell(payWbnb, netUsdcFromReserve);
+            euint64 paid = cWBNB.confidentialTransfer(address(reserve), encPayWbnb);
+            if (euint64.unwrap(paid) == bytes32(0)) revert ConfidentialTransferFailed();
+            euint64 receivedUsdc = reserve.settleNetSell(payWbnb, netUsdcFromReserve);
+            if (euint64.unwrap(receivedUsdc) == bytes32(0)) revert ConfidentialTransferFailed();
         }
 
         emit EpochFinalized(
@@ -462,19 +533,22 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
 
     /// @notice Escape hatch: aborts an epoch stuck in Decrypting after DECRYPT_TIMEOUT so funds can always be claimed.
     function abortStaleEpoch(uint256 epochId) external nonReentrant {
+        if (epochId == 0 || epochId > currentEpochId) revert InvalidEpoch(epochId);
         Epoch storage ep = _epochs[epochId];
         if (ep.status != EpochStatus.Decrypting) revert EpochNotDecrypting(epochId);
         uint48 unlockAt = ep.closedAt + DECRYPT_TIMEOUT;
         if (block.timestamp < unlockAt) revert DecryptTimeoutNotReached(epochId, unlockAt);
 
+        decryptingEpochCount -= 1;
         ep.status = EpochStatus.Aborted;
         emit EpochAborted(epochId, ep.submissionCount);
     }
 
     /// @notice Pull-based constant-path settlement (or full encrypted refund on Aborted epochs).
     /// @dev Unconditionally transfers both cWBNB and cUSDC (encrypted 0 on unused leg) so BUY, SELL, and DECOY
-    ///      claims emit identical logs, gas, and HCU.
+    ///      claims emit identical log counts, gas, and HCU.
     function claim(uint256 epochId) external nonReentrant {
+        if (epochId == 0 || epochId > currentEpochId) revert InvalidEpoch(epochId);
         Epoch storage ep = _epochs[epochId];
         if (ep.status != EpochStatus.Finalized && ep.status != EpochStatus.Aborted) {
             revert EpochNotSettled(epochId);
@@ -501,6 +575,9 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
 
         euint64 sentWbnb = cWBNB.confidentialTransfer(msg.sender, outWbnb);
         euint64 sentUsdc = cUSDC.confidentialTransfer(msg.sender, outUsdc);
+        if (euint64.unwrap(sentWbnb) == bytes32(0) || euint64.unwrap(sentUsdc) == bytes32(0)) {
+            revert ConfidentialTransferFailed();
+        }
 
         pos.claimedWbnb = sentWbnb;
         pos.claimedUsdc = sentUsdc;
@@ -510,11 +587,11 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         FHE.allowThis(sentUsdc);
         FHE.allow(sentUsdc, msg.sender);
 
-        emit EpochClaimed(epochId, msg.sender);
+        emit EpochClaimed(epochId, msg.sender, euint64.unwrap(sentUsdc), euint64.unwrap(sentWbnb));
     }
 
     /// @notice Grants read-only FHE ACL decryption permission to an auditor for ONLY the caller's single-epoch receipt.
-    /// @dev Never exposes the caller's ERC-7984 wallet balances or positions in other epochs.
+    /// @dev Re-calling after additional submissions or after `claim()` refreshes ACL on the latest handles.
     function grantAuditAccess(uint256 epochId, address auditor) external {
         if (auditor == address(0)) revert InvalidAddress();
         EpochPosition storage pos = positions[epochId][msg.sender];
@@ -528,26 +605,30 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         }
 
         auditGranted[epochId][msg.sender][auditor] = true;
-        emit AuditAccessGranted(epochId, msg.sender, auditor);
+        emit AuditAccessGranted(epochId, msg.sender, auditor, pos.claimed);
     }
 
-    /// @notice Updates configuration for future epochs.
+    /// @notice Updates timing and quorum parameters for future epochs (oracle and reserve are immutable).
     function setVaultParameters(
         uint32 epochDuration_,
         uint32 minActiveQuorum_,
-        address oracle_,
-        address reserve_
+        uint64 minActiveBuyUsdc_,
+        uint64 minActiveSellWbnb_
     ) external onlyOwner {
-        if (oracle_ == address(0) || reserve_ == address(0)) revert InvalidAddress();
-        if (epochDuration_ < MIN_EPOCH_DURATION || minActiveQuorum_ < MIN_ALLOWED_QUORUM) {
+        if (
+            epochDuration_ < MIN_EPOCH_DURATION ||
+            minActiveQuorum_ < MIN_ALLOWED_QUORUM ||
+            minActiveBuyUsdc_ < MIN_NOTIONAL_USDC ||
+            minActiveSellWbnb_ < MIN_NOTIONAL_WBNB
+        ) {
             revert InvalidConfig();
         }
         epochDuration = epochDuration_;
         minActiveQuorum = minActiveQuorum_;
-        oracle = AntiphasePriceOracle(oracle_);
-        reserve = AntiphaseReserve(reserve_);
+        minActiveBuyUsdc = minActiveBuyUsdc_;
+        minActiveSellWbnb = minActiveSellWbnb_;
 
-        emit VaultParametersUpdated(epochDuration_, minActiveQuorum_, oracle_, reserve_);
+        emit VaultParametersUpdated(epochDuration_, minActiveQuorum_, minActiveBuyUsdc_, minActiveSellWbnb_);
     }
 
     /// @notice Returns public metadata and settlement results for an epoch.
@@ -584,6 +665,16 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
             ep.reserveUsdcPaid,
             ep.reserveWbnbPaid
         );
+    }
+
+    /// @notice Returns the minimum active notional thresholds snapshotted for a given epoch.
+    function getEpochThresholds(uint256 epochId)
+        external
+        view
+        returns (uint64 epochMinBuyUsdc, uint64 epochMinSellWbnb)
+    {
+        Epoch storage ep = _epochs[epochId];
+        return (ep.minActiveBuyUsdc, ep.minActiveSellWbnb);
     }
 
     /// @notice Returns encrypted ciphertext handles stored for an epoch.
@@ -649,6 +740,8 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         ep.openedAt = uint48(block.timestamp);
         ep.closesAt = uint48(block.timestamp) + epochDuration;
         ep.minActiveQuorum = minActiveQuorum;
+        ep.minActiveBuyUsdc = minActiveBuyUsdc;
+        ep.minActiveSellWbnb = minActiveSellWbnb;
 
         // Use distinct computed zero handles so the 1st submission in an epoch cannot collide
         // with per-position trivial zero handles (eliminates 1st-tx warm-ACL gas skew).
@@ -666,7 +759,40 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         FHE.allowThis(epochZeroSell);
         FHE.allowThis(epochZeroCount);
 
-        emit EpochOpened(newId, ep.openedAt, ep.closesAt, minActiveQuorum);
+        emit EpochOpened(newId, ep.openedAt, ep.closesAt, minActiveQuorum, minActiveBuyUsdc, minActiveSellWbnb);
+    }
+
+    function _updatePosition(
+        Epoch storage ep,
+        EpochPosition storage pos,
+        address trader,
+        euint64 actualBuy,
+        euint64 actualSell
+    ) private returns (ebool newlyActive) {
+        euint64 zero64 = FHE.asEuint64(0);
+        bool hasPrev = pos.initialized;
+
+        euint64 nextBuy = FHE.add(hasPrev ? pos.buyUsdc : zero64, actualBuy);
+        euint64 nextSell = FHE.add(hasPrev ? pos.sellWbnb : zero64, actualSell);
+
+        ebool prevActive = hasPrev ? pos.hasActive : FHE.asEbool(false);
+        ebool posMeetsMin = FHE.or(
+            FHE.ge(nextBuy, ep.minActiveBuyUsdc),
+            FHE.ge(nextSell, ep.minActiveSellWbnb)
+        );
+        newlyActive = FHE.and(posMeetsMin, FHE.not(prevActive));
+        ebool nextActive = FHE.or(prevActive, posMeetsMin);
+
+        pos.initialized = true;
+        pos.buyUsdc = nextBuy;
+        pos.sellWbnb = nextSell;
+        pos.hasActive = nextActive;
+
+        FHE.allowThis(nextBuy);
+        FHE.allow(nextBuy, trader);
+        FHE.allowThis(nextSell);
+        FHE.allow(nextSell, trader);
+        FHE.allowThis(nextActive);
     }
 
     function _recordEpochSlice(
@@ -676,31 +802,7 @@ contract AntiphaseVault is ZamaMultiChainConfig, Ownable, ReentrancyGuard {
         euint64 actualBuy,
         euint64 actualSell
     ) private {
-        EpochPosition storage pos = positions[epochId][trader];
-        ebool newlyActive;
-        {
-            euint64 zero64 = FHE.asEuint64(0);
-            bool hasPrev = pos.initialized;
-
-            euint64 nextBuy = FHE.add(hasPrev ? pos.buyUsdc : zero64, actualBuy);
-            euint64 nextSell = FHE.add(hasPrev ? pos.sellWbnb : zero64, actualSell);
-
-            ebool prevActive = hasPrev ? pos.hasActive : FHE.asEbool(false);
-            ebool txHasActive = FHE.or(FHE.gt(actualBuy, zero64), FHE.gt(actualSell, zero64));
-            newlyActive = FHE.and(txHasActive, FHE.not(prevActive));
-            ebool nextActive = FHE.or(prevActive, txHasActive);
-
-            pos.initialized = true;
-            pos.buyUsdc = nextBuy;
-            pos.sellWbnb = nextSell;
-            pos.hasActive = nextActive;
-
-            FHE.allowThis(nextBuy);
-            FHE.allow(nextBuy, trader);
-            FHE.allowThis(nextSell);
-            FHE.allow(nextSell, trader);
-            FHE.allowThis(nextActive);
-        }
+        ebool newlyActive = _updatePosition(ep, positions[epochId][trader], trader, actualBuy, actualSell);
 
         euint64 nextTotalBuy = FHE.add(ep.totalBuyUsdc, actualBuy);
         euint64 nextTotalSell = FHE.add(ep.totalSellWbnb, actualSell);

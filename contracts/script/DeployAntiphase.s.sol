@@ -15,58 +15,62 @@ interface IMintableERC20 is IERC20 {
 }
 
 /// @title DeployAntiphase
-/// @notice Deploys the Antiphase protocol stack to BSC Testnet (Chain ID 97) wired to Zama's official
-///         cUSDCMock and Chainlink's live BNB/USD oracle, seeds Reserve liquidity, and writes deployment JSON.
+/// @notice Deploys Antiphase v2.0 to BSC Testnet (Chain ID 97) wired to Zama's official cUSDCMock and Chainlink's
+///         live BNB/USD oracle (ownerless immutable <=1h freshness), binds Reserve once with a 24h withdraw timelock,
+///         seeds Reserve liquidity, and writes deployment JSON.
 contract DeployAntiphase is Script {
     // Verified live BSC Testnet (Chain ID 97) official infrastructure
     address public constant ZAMA_CUSDC_MOCK = 0xbD875FBC6048461f703691793049Da082CeF9e78;
     address public constant ZAMA_USDC_MOCK = 0xF468c93b4F9c5Fc72698d0674B7C5c61ceD124DC;
     address public constant CHAINLINK_BNB_USD = 0x2514895c72f50D8bd4B4F9b1110F0D6bD2c97526;
 
-    // 45s testnet epochs for crisp judge UX; minActiveQuorum = 2 distinct non-zero participants
-    uint32 public constant TESTNET_EPOCH_DURATION = 45;
+    // Hardened v2.0 testnet parameters
+    uint32 public constant TESTNET_EPOCH_DURATION = 90;
     uint32 public constant MIN_ACTIVE_QUORUM = 2;
+    uint64 public constant MIN_ACTIVE_BUY_USDC = 10_000_000; // $10 cUSDC minimum active commitment
+    uint64 public constant MIN_ACTIVE_SELL_WBNB = 20_000; // 0.02 cWBNB (~$10) minimum active commitment
+    uint256 public constant ORACLE_MAX_STALENESS = 1 hours;
+    uint48 public constant RESERVE_WITHDRAW_DELAY = 24 hours;
 
     function run() external {
+        require(block.chainid == 97, "DeployAntiphase targets BSC Testnet (Chain ID 97)");
+
         uint256 deployerPk = vm.envUint("DEPLOYER_PK");
         address deployer = vm.addr(deployerPk);
 
-        console2.log("Deploying Antiphase to chainId:", block.chainid);
+        console2.log("Deploying Antiphase v2.0 to chainId:", block.chainid);
         console2.log("Deployer:", deployer);
 
         vm.startBroadcast(deployerPk);
 
-        // 1. Deploy WBNBMock + Canonical OZ ERC-7984 ConfidentialWBNB (6 decimals, rate = 1e12)
+        // 1. Deploy faucet-only WBNBMock + Canonical OZ ERC-7984 ConfidentialWBNB (6 decimals, rate = 1e12)
         WBNBMock wbnb = new WBNBMock();
         ConfidentialWBNB cWBNB = new ConfidentialWBNB(wbnb);
 
-        // 2. Deploy Chainlink BNB/USD Oracle (24h testnet staleness guard, live Chainlink primary)
-        AntiphasePriceOracle oracle = new AntiphasePriceOracle(
-            CHAINLINK_BNB_USD,
-            24 hours,
-            463_430_000,
-            true
-        );
+        // 2. Deploy ownerless, immutable Chainlink BNB/USD Oracle (1h max staleness, zero fallback)
+        AntiphasePriceOracle oracle = new AntiphasePriceOracle(CHAINLINK_BNB_USD, ORACLE_MAX_STALENESS);
 
-        // 3. Deploy AntiphaseReserve & AntiphaseVault
-        AntiphaseReserve reserve = new AntiphaseReserve(ZAMA_CUSDC_MOCK, address(cWBNB));
+        // 3. Deploy AntiphaseReserve (24h withdraw timelock) & AntiphaseVault (immutable oracle & reserve)
+        AntiphaseReserve reserve = new AntiphaseReserve(ZAMA_CUSDC_MOCK, address(cWBNB), RESERVE_WITHDRAW_DELAY);
         AntiphaseVault vault = new AntiphaseVault(
             ZAMA_CUSDC_MOCK,
             address(cWBNB),
             address(oracle),
             address(reserve),
             TESTNET_EPOCH_DURATION,
-            MIN_ACTIVE_QUORUM
+            MIN_ACTIVE_QUORUM,
+            MIN_ACTIVE_BUY_USDC,
+            MIN_ACTIVE_SELL_WBNB
         );
-        reserve.setVault(address(vault));
+        reserve.bindVault(address(vault));
 
-        // 4. Seed AntiphaseReserve with 100,000 cUSDC + 200 cWBNB for post-netting residual fills
+        // 4. Seed AntiphaseReserve with 100,000 cUSDC + 200 cWBNB using exact approvals
         IMintableERC20(ZAMA_USDC_MOCK).mint(deployer, 100_000_000_000); // 100,000 USDC (6 dec)
         wbnb.mint(deployer, 100 ether);
         wbnb.mint(deployer, 100 ether);
 
-        IERC20(ZAMA_USDC_MOCK).approve(address(reserve), type(uint256).max);
-        wbnb.approve(address(reserve), type(uint256).max);
+        IERC20(ZAMA_USDC_MOCK).approve(address(reserve), 100_000_000_000);
+        wbnb.approve(address(reserve), 200 ether);
         reserve.seedLiquidity(100_000_000_000, 200 ether);
 
         // 5. Initialize Vault's zero ERC-7984 handles on both tokens for constant-path gas/HCU parity

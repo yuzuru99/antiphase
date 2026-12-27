@@ -6,6 +6,9 @@ export const BSC_TESTNET_RPC = "https://bsc-testnet-rpc.publicnode.com";
 export const BSCSCAN_BASE = "https://testnet.bscscan.com";
 export const SOURCIFY_REPO_BASE = "https://repo.sourcify.dev/contracts/full_match/97";
 
+export const MAX_UINT64 = (1n << 64n) - 1n;
+export const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+
 export const EPOCH_STATUS_LABELS = ["Open", "Decrypting (KMS)", "Finalized", "Aborted (Refund)"];
 
 export const ERC20_ABI = parseAbi([
@@ -25,22 +28,34 @@ export const WRAPPER_ABI = parseAbi([
 
 export const ORACLE_ABI = parseAbi([
   "function getPriceE6() external view returns (uint64 priceE6, uint256 updatedAt, bool isChainlinkLive)",
+  "function tryGetPriceE6() external view returns (bool ok, uint64 priceE6, uint256 updatedAt)",
+  "function maxStaleness() external view returns (uint256)",
 ]);
 
 export const RESERVE_ABI = parseAbi([
+  "function vault() external view returns (address)",
   "function availableUsdc() external view returns (uint64)",
   "function availableWbnb() external view returns (uint64)",
   "function settledResidualEpochs() external view returns (uint256)",
   "function cumulativeUsdcSupplied() external view returns (uint256)",
   "function cumulativeWbnbSupplied() external view returns (uint256)",
+  "function withdrawDelay() external view returns (uint48)",
 ]);
 
 export const VAULT_ABI = parseAbi([
+  "function cUSDC() external view returns (address)",
+  "function cWBNB() external view returns (address)",
+  "function oracle() external view returns (address)",
+  "function reserve() external view returns (address)",
   "function currentEpochId() external view returns (uint256)",
   "function epochDuration() external view returns (uint32)",
   "function minActiveQuorum() external view returns (uint32)",
+  "function minActiveBuyUsdc() external view returns (uint64)",
+  "function minActiveSellWbnb() external view returns (uint64)",
   "function nextScheduleId() external view returns (uint256)",
+  "function decryptingEpochCount() external view returns (uint256)",
   "function getEpochSummary(uint256 epochId) external view returns (uint8 status, uint48 openedAt, uint48 closesAt, uint48 closedAt, uint64 clearingPriceE6, uint32 submissionCount, uint32 epochMinQuorum, bool quorumMet, uint64 clearedNetWbnb, uint64 clearedNetUsdc, uint64 reserveUsdcPaid, uint64 reserveWbnbPaid)",
+  "function getEpochThresholds(uint256 epochId) external view returns (uint64 epochMinBuyUsdc, uint64 epochMinSellWbnb)",
   "function getEpochCiphertexts(uint256 epochId) external view returns (bytes32 totalBuyUsdc, bytes32 totalSellWbnb, bytes32 activeOrderCount, bytes32 quorumMetHandle, bytes32 netWbnbFromReserveHandle, bytes32 netUsdcFromReserveHandle)",
   "function getEpochDecryptHandles(uint256 epochId) external view returns (bytes32[3])",
   "function getPositionHandles(uint256 epochId, address trader) external view returns (bool initialized, bool claimed, bytes32 buyUsdcHandle, bytes32 sellWbnbHandle, bytes32 claimedUsdcHandle, bytes32 claimedWbnbHandle)",
@@ -51,7 +66,9 @@ export const VAULT_ABI = parseAbi([
   "function executeScheduleSlice(uint256 scheduleId) external",
   "function cancelSchedule(uint256 scheduleId) external",
   "function closeEpoch(uint256 epochId) external",
+  "function abortEpochOnStaleOracle(uint256 epochId) external",
   "function finalizeEpoch(uint256 epochId, bytes abiEncodedCleartexts, bytes decryptionProof) external",
+  "function abortStaleEpoch(uint256 epochId) external",
   "function claim(uint256 epochId) external",
   "function grantAuditAccess(uint256 epochId, address auditor) external",
 ]);
@@ -66,10 +83,61 @@ export function isZeroHandle(h) {
   return !h || /^0x0+$/.test(h);
 }
 
+export function isHexAddress(v) {
+  return typeof v === "string" && /^0x[0-9a-fA-F]{40}$/.test(v);
+}
+
+export function isNonZeroAddress(v) {
+  return isHexAddress(v) && v.toLowerCase() !== ZERO_ADDRESS;
+}
+
+export function isTxHash(v) {
+  return typeof v === "string" && /^0x[0-9a-fA-F]{64}$/.test(v);
+}
+
+export function escHtml(str) {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+/**
+ * Exact decimal string to 1e6-scaled BigInt parser (zero floating-point rounding drift).
+ * Rejects scientific notation, negative values, >6 decimal places, or overflow past uint64.
+ */
+export function parseUnits6(raw) {
+  const s = String(raw ?? "").trim();
+  if (!/^\d+(?:\.\d{0,6})?$/.test(s)) {
+    throw new Error("Enter a valid non-negative number with up to 6 decimals.");
+  }
+  const [intPart, fracPart = ""] = s.split(".");
+  const paddedFrac = (fracPart + "000000").slice(0, 6);
+  const val = BigInt(intPart) * 1_000_000n + BigInt(paddedFrac);
+  if (val > MAX_UINT64) {
+    throw new Error("Amount exceeds uint64 confidential token limit.");
+  }
+  return val;
+}
+
+/**
+ * Exact BigInt-safe 1e6 formatter (no Number precision loss).
+ */
 export function fmtE6(val, digits = 2) {
-  const num = Number(val) / 1e6;
-  return num.toLocaleString("en-US", {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
-  });
+  let bi;
+  try {
+    bi = typeof val === "bigint" ? val : BigInt(Math.trunc(Number(val || 0)));
+  } catch {
+    return "0";
+  }
+  const neg = bi < 0n;
+  const abs = neg ? -bi : bi;
+  const intPart = abs / 1_000_000n;
+  const fracRaw = (abs % 1_000_000n).toString().padStart(6, "0");
+  const intStr = intPart.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  if (digits <= 0) return `${neg ? "-" : ""}${intStr}`;
+  const d = Math.min(6, digits);
+  return `${neg ? "-" : ""}${intStr}.${fracRaw.slice(0, d)}`;
 }

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
-
 /// @notice Minimal Chainlink AggregatorV3 interface.
 interface IAggregatorV3 {
     function decimals() external view returns (uint8);
@@ -20,100 +18,71 @@ interface IAggregatorV3 {
 }
 
 /// @title AntiphasePriceOracle
-/// @notice Normalizes a live Chainlink BNB/USD feed into a 1e6-scaled uint64 clearing price for FHE epoch netting.
-/// @dev Enforces positive price, completed round, and staleness bounds. Optional testnet fallback is explicitly
-///      surfaced via `isChainlinkLive = false` so callers always know whether Chainlink or fallback answered.
-contract AntiphasePriceOracle is Ownable {
+/// @notice Ownerless, immutable Chainlink BNB/USD normalizer producing 1e6-scaled uint64 clearing prices.
+/// @dev Enforces positive price, completed round, and strict freshness bounds (<= 1 hour). Never falls back to
+///      hardcoded or admin-set prices during batch settlement.
+contract AntiphasePriceOracle {
     uint8 public constant TARGET_DECIMALS = 6;
+    uint256 public constant MIN_STALENESS = 60;
+    uint256 public constant MAX_ALLOWED_STALENESS = 1 hours;
 
-    IAggregatorV3 public feed;
-    uint8 public feedDecimals;
-    uint256 public maxStaleness;
-    uint64 public fallbackPriceE6;
-    uint256 public fallbackUpdatedAt;
-    bool public allowFallbackWhenStale;
+    IAggregatorV3 public immutable feed;
+    uint8 public immutable feedDecimals;
+    uint256 public immutable maxStaleness;
 
+    error InvalidFeedAddress();
+    error InvalidMaxStaleness(uint256 provided, uint256 minAllowed, uint256 maxAllowed);
     error InvalidOraclePrice();
     error StaleOraclePrice(uint256 updatedAt, uint256 maxStaleness);
-    error InvalidMaxStaleness();
-    error InvalidFallbackPrice();
 
-    event OracleConfigUpdated(
-        address indexed feed,
-        uint256 maxStaleness,
-        uint64 fallbackPriceE6,
-        bool allowFallbackWhenStale
-    );
-
-    constructor(
-        address feed_,
-        uint256 maxStaleness_,
-        uint64 fallbackPriceE6_,
-        bool allowFallbackWhenStale_
-    ) Ownable(msg.sender) {
-        if (maxStaleness_ == 0) revert InvalidMaxStaleness();
-        feed = IAggregatorV3(feed_);
-        feedDecimals = feed_ != address(0) ? IAggregatorV3(feed_).decimals() : TARGET_DECIMALS;
-        maxStaleness = maxStaleness_;
-        fallbackPriceE6 = fallbackPriceE6_;
-        fallbackUpdatedAt = block.timestamp;
-        allowFallbackWhenStale = allowFallbackWhenStale_;
-
-        emit OracleConfigUpdated(feed_, maxStaleness_, fallbackPriceE6_, allowFallbackWhenStale_);
-    }
-
-    /// @notice Returns the current BNB/USD clearing price scaled by 1e6 (e.g., $463.43 -> 463_430_000).
-    function getPriceE6() external view returns (uint64 priceE6, uint256 updatedAt, bool isChainlinkLive) {
-        if (address(feed) != address(0)) {
-            try feed.latestRoundData() returns (
-                uint80 roundId,
-                int256 answer,
-                uint256,
-                uint256 roundUpdatedAt,
-                uint80 answeredInRound
-            ) {
-                bool validRound = answer > 0 && roundUpdatedAt > 0 && answeredInRound >= roundId;
-                bool fresh = roundUpdatedAt <= block.timestamp + 60 && block.timestamp <= roundUpdatedAt + maxStaleness;
-
-                if (validRound && fresh) {
-                    uint256 scaled = _scaleToE6(uint256(answer), feedDecimals);
-                    if (scaled > 0 && scaled <= type(uint64).max) {
-                        return (uint64(scaled), roundUpdatedAt, true);
-                    }
-                }
-
-                if (!allowFallbackWhenStale || fallbackPriceE6 == 0) {
-                    if (!validRound) revert InvalidOraclePrice();
-                    revert StaleOraclePrice(roundUpdatedAt, maxStaleness);
-                }
-            } catch {
-                if (!allowFallbackWhenStale || fallbackPriceE6 == 0) {
-                    revert InvalidOraclePrice();
-                }
-            }
+    constructor(address feed_, uint256 maxStaleness_) {
+        if (feed_ == address(0)) revert InvalidFeedAddress();
+        if (maxStaleness_ < MIN_STALENESS || maxStaleness_ > MAX_ALLOWED_STALENESS) {
+            revert InvalidMaxStaleness(maxStaleness_, MIN_STALENESS, MAX_ALLOWED_STALENESS);
         }
-
-        if (fallbackPriceE6 == 0) revert InvalidOraclePrice();
-        return (fallbackPriceE6, fallbackUpdatedAt, false);
+        feed = IAggregatorV3(feed_);
+        feedDecimals = IAggregatorV3(feed_).decimals();
+        maxStaleness = maxStaleness_;
     }
 
-    /// @notice Updates staleness tolerance or testnet fallback price.
-    function setOracleConfig(
-        address feed_,
-        uint256 maxStaleness_,
-        uint64 fallbackPriceE6_,
-        bool allowFallbackWhenStale_
-    ) external onlyOwner {
-        if (maxStaleness_ == 0) revert InvalidMaxStaleness();
-        if (allowFallbackWhenStale_ && fallbackPriceE6_ == 0) revert InvalidFallbackPrice();
-        feed = IAggregatorV3(feed_);
-        feedDecimals = feed_ != address(0) ? IAggregatorV3(feed_).decimals() : TARGET_DECIMALS;
-        maxStaleness = maxStaleness_;
-        fallbackPriceE6 = fallbackPriceE6_;
-        fallbackUpdatedAt = block.timestamp;
-        allowFallbackWhenStale = allowFallbackWhenStale_;
+    /// @notice Returns the live Chainlink BNB/USD clearing price scaled by 1e6 (e.g., $466.20 -> 466_200_000).
+    /// @dev Always reverts if the feed is invalid, incomplete, or older than `maxStaleness`.
+    function getPriceE6() external view returns (uint64 priceE6, uint256 updatedAt, bool isChainlinkLive) {
+        (bool ok, uint64 scaled, uint256 roundUpdatedAt, bool wasStale) = _readFeed();
+        if (!ok) {
+            if (wasStale) revert StaleOraclePrice(roundUpdatedAt, maxStaleness);
+            revert InvalidOraclePrice();
+        }
+        return (scaled, roundUpdatedAt, true);
+    }
 
-        emit OracleConfigUpdated(feed_, maxStaleness_, fallbackPriceE6_, allowFallbackWhenStale_);
+    /// @notice Non-reverting price check used by AntiphaseVault's stale-oracle epoch abort escape hatch.
+    function tryGetPriceE6() external view returns (bool ok, uint64 priceE6, uint256 updatedAt) {
+        (ok, priceE6, updatedAt,) = _readFeed();
+    }
+
+    function _readFeed() private view returns (bool ok, uint64 priceE6, uint256 roundUpdatedAt, bool wasStale) {
+        try feed.latestRoundData() returns (
+            uint80 roundId,
+            int256 answer,
+            uint256,
+            uint256 updatedAt_,
+            uint80 answeredInRound
+        ) {
+            roundUpdatedAt = updatedAt_;
+            bool validRound = answer > 0 && updatedAt_ > 0 && answeredInRound >= roundId;
+            if (!validRound) return (false, 0, updatedAt_, false);
+
+            bool fresh = updatedAt_ <= block.timestamp + 60 && block.timestamp <= updatedAt_ + maxStaleness;
+            if (!fresh) return (false, 0, updatedAt_, true);
+
+            uint256 scaled = _scaleToE6(uint256(answer), feedDecimals);
+            if (scaled == 0 || scaled > type(uint64).max) return (false, 0, updatedAt_, false);
+
+            return (true, uint64(scaled), updatedAt_, false);
+        } catch {
+            return (false, 0, 0, false);
+        }
     }
 
     function _scaleToE6(uint256 raw, uint8 srcDecimals) private pure returns (uint256) {

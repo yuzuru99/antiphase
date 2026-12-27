@@ -1207,15 +1207,37 @@ body {
 
 .settle-bar {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
   align-items: stretch;
 }
 
 .settle-bar .btn {
-  font-size: 10.5px;
-  padding: 10px 8px;
+  font-size: 10px;
+  padding: 10px 6px;
   text-align: center;
+}
+
+.sched-lookup-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--surface-0);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 9.5px;
+  color: var(--text-dim);
+  letter-spacing: 0.05em;
+}
+
+.sched-lookup-bar input {
+  width: 56px;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  padding: 2px 5px;
+  color: var(--text);
 }
 
 /* ===================================================================== */

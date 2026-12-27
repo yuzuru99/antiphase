@@ -1,105 +1,116 @@
 {
+  "version": "2.0",
   "network": "BSC Testnet (Chain ID 97)",
-  "executedAtUtc": "2026-12-26T03:46:45.668Z",
+  "executedAt": "2026-12-27T01:47:34.980Z",
   "contracts": {
     "cUSDC": "0xbD875FBC6048461f703691793049Da082CeF9e78",
-    "cWBNB": "0x0ABA68b725854b3ed8db3069E79877D0858dd6B4",
+    "cWBNB": "0x27fe4C082877FCA62bF07082fe6d3f78946a9ca0",
     "chainId": 97,
     "chainlinkBnbUsd": "0x2514895c72f50D8bd4B4F9b1110F0D6bD2c97526",
     "deployer": "0xD10f516D52468067c603d5625dD1f966Af2FE3dF",
-    "oracle": "0x54F5dE5A188A8254aa47d4A18f4572eB00983e0E",
-    "reserve": "0x65c2DFB8b7596750babFD78eA7AD48c3Df562108",
+    "oracle": "0x5BCE5ecf370e581D328A5189EdE0Cde8C8c06016",
+    "reserve": "0x0AE73a4c087D530ed2BCde1C12631a2B60183388",
     "usdcMock": "0xF468c93b4F9c5Fc72698d0674B7C5c61ceD124DC",
-    "vault": "0xbfA729027543894828E473a1C2AbbA2215F27acE",
-    "wbnbMock": "0x7c329E72A01022D74f3ed0eF7B9363bc25a09cB7"
+    "vault": "0x62c836DEb85C561f0d3B78BD78D8C56918f0AF07",
+    "wbnbMock": "0xB1ff1fE50D3749a5Daa77C96D11589F0CA028cC4"
   },
   "oracleSnapshot": {
-    "priceE6": 463427827,
-    "priceUsd": 463.427827,
-    "updatedAt": 1798253658,
+    "priceE6": 466201433,
+    "priceUsd": 466.201433,
+    "updatedAt": 1798333370,
     "isChainlinkLive": true
   },
   "participants": {
-    "alice": "0x4D6414217971CC16def5F2Bfa18614F8a460C0df",
-    "bob": "0x21D3a35933b5A5127f227dbDaAc2A8210208552d",
-    "charlieDecoy": "0x7eFB14BD8e426C97C58dB54A27AaCf853178546e",
-    "auditor": "0x534a237E070c068A036E8d1656Fa0A5FbE4E6aFB"
+    "alice": "0x270B4a2F2B75b2938987afD9B7e85C847e25C91C",
+    "bob": "0xF548cCe773e3308A7cB02d11D93Bb65e06d78a4e",
+    "charlieDecoy": "0xD79dD95116380dc5b30361C2FE9aFa001b5Db7E2",
+    "auditor": "0xb8493bd96517d681BCD2dC7D48A5441176a90DFC",
+    "whaleEpochDustTest": "0x826502B21139F6B3bE0E2386a89F357a2C39Db1E",
+    "dustSybil1MicroUsdc": "0x376EF6b8F1e8b47eF3fE791030f379498F7DD9A7"
   },
   "epoch1_fullAntiphaseCow": {
-    "epochId": 1,
+    "epochId": 2,
+    "clearingPriceE6": 466201433,
     "txs": {
-      "submitBuy": "0x721616b58e5c83a8267adffac9ad7e7157f4a1c32f0e1485bf0ccf0d7b5cf456",
-      "submitSell": "0xa0f140e7885e225568f9ff1d6d64d9eb1001427db10305839d7e6e08218b2395",
-      "submitDecoy": "0x764b1248cbfbe4cb8a047090a2df79fae6d85e596f15b8ebc944b236a64858bc",
-      "closeEpoch": "0x80a76b99c6191100745bded4bd54972f5b08947e236ca0ea91a006ff2b59dc1d",
-      "finalizeEpoch": "0x280bdf41593577129a0dc63ec2c96af2ab0f8e17a9e332f01ff9eb7498149ab5",
-      "claimBuy": "0x3fad43b86d66977a19d334079f2b20fc6ec4c574469432639ea118085cf34f92",
-      "claimSell": "0xa4c6a2714a17a5711521cd29106f58cfe867a72e1b49bbdc5878a7db0218566d",
-      "claimDecoy": "0xee4b60c97c20596fc67d3e6128601f796cb0adab3470c8003d2e70120f1d55c5",
-      "grantAuditAccess": "0xc6e2ce5b2d2c06ffee030bd9a3750c727371559b3068f06198f79d89dc0f48c3"
+      "submitBuy": "0x938f5694887ef0659d84107771bd6c03916f00fd383be8958da24fb876ed81b2",
+      "submitSell": "0x4de781d1c050af71a495146fb938dc85e27771e1c78e763f0db31f2ff721da12",
+      "submitDecoy": "0x808693b513efa6995620ef01bf2971d52f3361e2ce252ba99dbc6d062aec8d53",
+      "closeEpoch": "0x5115d4238e117d7fcb975e69082f149fafd6e5e9e1fb446f71366e12d33fda76",
+      "finalizeEpoch": "0x56e36830899091b68995fa44ddffc33724ed1140cff7a4455ae2c774af6a70bf",
+      "claimBuy": "0x73fc599aaaede43763c72fa8fcad08abc37c271835197b2065e7e9d77a36887c",
+      "claimSell": "0x74a928fecc58a1472460f8e56e73e1105eaf27f70bfae815bc829bae74de34bd",
+      "claimDecoy": "0xf043154285e16c2657595ee8995f1ae74dacb319556a645bb4e384ce4cc33754",
+      "grantAuditAccess": "0xba7dfb00b8bdd5bb00a9f4236306fe92b808bc6e64e170adf2a5c7e08099919c"
     },
     "submitIntentTelemetry": {
-      "gasBuy": 1546495,
-      "gasSell": 1546519,
-      "gasDecoy": 1546495,
+      "gasBuy": 1545759,
+      "gasSell": 1545747,
+      "gasDecoy": 1545735,
       "logsBuy": 55,
       "logsSell": 55,
       "logsDecoy": 55
     },
     "claimTelemetry": {
-      "gasBuy": 843776,
-      "gasSell": 843776,
-      "gasDecoy": 843776,
+      "gasBuy": 846533,
+      "gasSell": 846533,
+      "gasDecoy": 846533,
       "logsBuy": 35,
       "logsSell": 35,
       "logsDecoy": 35
     },
     "kmsDecryption": {
-      "latencyMs": 11555,
+      "latencyMs": 11349,
       "quorumMet": true,
       "netWbnbFromReserve": "0",
       "netUsdcFromReserve": "0",
       "reserveEpochsDelta": 0
     },
     "userAndAuditVerification": {
-      "aliceDecryptedInputUsdc": "463427827",
+      "aliceDecryptedInputUsdc": "466201433",
       "aliceDecryptedReceivedWbnb": "1000000",
       "unauthorizedAuditorRefused": true,
-      "auditorDecryptedInputUsdc": "463427827",
+      "unauthorizedErrorSnippet": "Account 0xb8493bd96517d681BCD2dC7D48A5441176a90DFC is not entitled to decrypt",
+      "auditorDecryptedInputUsdc": "466201433",
       "auditorDecryptedReceivedWbnb": "1000000"
     }
   },
   "epoch2_partialCowResidualReserve": {
-    "epochId": 2,
+    "epochId": 4,
     "txs": {
-      "submitBuy": "0xe12213cbecc51322cb3ebff81ac88098de08d4b6f41d98c2fba6aef6e1a2fb6c",
-      "submitSell": "0xa6509bb20232e78d4dc5a4e2315537ba4750851b612cd6777f1bceb18d9878ae",
-      "closeEpoch": "0x26f9e0b98f65dfa600092be58a7d18f8b2a04a36fd177643c937462bdd4173d7",
-      "finalizeEpoch": "0x26f2d1eb0eb2856e25ca8b82c4b2b2c816a56424c81ec115013fc9b26a76765f",
-      "claimBuy": "0x3be508e47f0c57998e94e35e589f44f5532f7094822572b9a49129eb13365fe4",
-      "claimSell": "0xa7d74b21657ccbaf89a3459d6f3a92b9886f93006c6588dd4359a4d4dca0f426"
+      "submitBuy": "0xf0d53f2fef0427f6748f7775f1f2dc818bbf372d23000a21bcb3a0bec12ad4c9",
+      "submitSell": "0x3e410a04f23d6831e68594e949345e24526b57c370d313984cebe74b0a634cc8",
+      "closeEpoch": "0xb7811e02bd0a738d07822b0c64ca98b1f7ee22cc1101bca30b854158c0153098",
+      "finalizeEpoch": "0x062f4950e712cfd537546385a0a7d1e6c68cae467d91b8a1d162e1d6a9e16a86",
+      "claimBuy": "0x32ee3925c567482162844de248d91c7f50ebd51f40a0e0a94eed1c2cb2da964c",
+      "claimSell": "0x8afc3e2709482aa4528f4ffca51d36c7a1a96d881487f407b6c3c1b37adf56b7"
     },
     "kmsDecryption": {
-      "latencyMs": 12924,
+      "latencyMs": 13483,
       "quorumMet": true,
       "netWbnbFromReserve": "1500000",
       "netUsdcFromReserve": "0"
     }
   },
   "epoch3_sybilDecoyDefenseAbort": {
-    "epochId": 3,
+    "epochId": 6,
+    "dustSybilAmountUsdcE6": "1",
     "txs": {
-      "submitBuy": "0x1efc7acf55ebe66c8473325cfc363656d231ced81817fb06d1b84afb221620a5",
-      "submitDecoy": "0x8469a248349a9ea9779100b83b59b16d79b5bcbfdb8f2ea782b7a57b98e01589",
-      "closeEpoch": "0x8b826927bd7f499d7fbc3f8a3264b315a037d7f563efe155ca0ca1ad062964cb",
-      "finalizeEpoch": "0xcf95bc055ca894ae86d92c8090ee8eb7eb992674675b2837559114105519a0e2",
-      "claimRefund": "0x00aab5bd1658edfc71d843f38cd4166b11ba8dbb4acfcb6415cc5f19c90908c9"
+      "submitBuy": "0xe0a3635d830a8ed11f70d3ab8fe3eb12f3645f2725ccc81aa9dfe68647ae031c",
+      "submitDustSybil": "0xa3cba0685907456afbd3baa82ff7b5522ba84242aa4f7017e0257ca24fa03343",
+      "closeEpoch": "0xace2acb33afa92c8d97f7bc549ab1c23087024f717fdbba7fa973c88cb6ae099",
+      "finalizeEpoch": "0x4d9e14a7dcb230921feecf5021348201ae9862a32584871a9c7e1d60772b44a0",
+      "claimRefund": "0x4b2caf91be71e12f99132c02e147b5d63ed40e7aea0cbe1e1400d5d895b82652"
     },
     "kmsDecryption": {
-      "latencyMs": 13522,
+      "latencyMs": 12320,
       "quorumMet": false,
       "netWbnbFromReserve": "0",
       "netUsdcFromReserve": "0"
+    },
+    "refundVerification": {
+      "expectedRefundUsdc": "466201433",
+      "decryptedRefundUsdc": "466201433",
+      "refundExactMatch": true
     }
   }
 }

@@ -1,8 +1,8 @@
 [
   {
     "fn": "submitIntent(epochId, encBuy, encSell, proof)",
-    "txHcu": 2377194,
-    "depthHcu": 588000,
+    "txHcu": 2305194,
+    "depthHcu": 714000,
     "variance": "0 log diff · 0 HCU diff"
   },
   {
@@ -25,15 +25,15 @@
   },
   {
     "fn": "createSchedule(encBuy, encSell, proof, slices, start)",
-    "txHcu": 3332064,
-    "depthHcu": 1287000,
-    "variance": "Constant-path dual escrow"
+    "txHcu": 3770096,
+    "depthHcu": 1506032,
+    "variance": "Constant-path · overflow-clamped"
   },
   {
     "fn": "executeScheduleSlice(scheduleId)",
-    "txHcu": 1967130,
-    "depthHcu": 600000,
-    "variance": "Permissionless keeper drip"
+    "txHcu": 1895130,
+    "depthHcu": 726000,
+    "variance": "Permissionless manual drip"
   },
   {
     "fn": "cancelSchedule(scheduleId)",

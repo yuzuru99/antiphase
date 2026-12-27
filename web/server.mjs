@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DIST_DIR = path.join(__dirname, "dist");
+const DIST_DIR = fs.realpathSync(path.join(__dirname, "dist"));
 const PORT = Number(process.env.PORT || 8080);
 
 const MIME = {
@@ -20,44 +20,117 @@ const MIME = {
   ".txt": "text/plain; charset=utf-8",
 };
 
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "worker-src 'self' blob:",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' data:",
+  "connect-src 'self' https://*.bnbchain.org https://*.publicnode.com https://*.zama.org https://*.zama.ai https://testnet.bscscan.com https://repo.sourcify.dev",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "object-src 'none'",
+].join("; ");
+
 const BASE_HEADERS = {
   "Cross-Origin-Opener-Policy": "same-origin",
   "Cross-Origin-Embedder-Policy": "credentialless",
   "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
   "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Content-Security-Policy": CSP,
 };
 
+function sendError(res, status, message) {
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+  res.writeHead(status, { ...BASE_HEADERS, "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(message);
+}
+
+function resolveContainedFile(relPath) {
+  const candidate = path.join(DIST_DIR, relPath);
+  if (!candidate.startsWith(DIST_DIR + path.sep) && candidate !== DIST_DIR) return null;
+  try {
+    const real = fs.realpathSync(candidate);
+    if (!real.startsWith(DIST_DIR + path.sep) && real !== DIST_DIR) return null;
+    const st = fs.statSync(real);
+    if (!st.isFile()) return null;
+    return real;
+  } catch {
+    return null;
+  }
+}
+
 const server = http.createServer((req, res) => {
-  const urlPath = (req.url || "/").split("?")[0];
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    sendError(res, 405, "Method Not Allowed");
+    return;
+  }
+
+  let urlPath = "/";
+  try {
+    urlPath = new URL(req.url || "/", "http://localhost").pathname;
+  } catch {
+    sendError(res, 400, "Bad Request");
+    return;
+  }
 
   if (urlPath === "/api/health") {
-    res.writeHead(200, { ...BASE_HEADERS, "Content-Type": "application/json" });
+    res.writeHead(200, { ...BASE_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" });
     res.end(JSON.stringify({ ok: true, service: "antiphase-web", chainId: 97 }));
     return;
   }
 
-  let safePath = path.normalize(urlPath).replace(/^(\.\.[/\\])+/, "");
+  let safePath = path.posix.normalize(urlPath);
   if (safePath === "/" || safePath === ".") safePath = "/index.html";
   if (safePath === "/favicon.ico") safePath = "/favicon.svg";
-  let filePath = path.join(DIST_DIR, safePath);
 
-  if (!filePath.startsWith(DIST_DIR) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-    filePath = path.join(DIST_DIR, "index.html");
+  let filePath = resolveContainedFile(safePath);
+
+  if (!filePath) {
+    // Only fall back to index.html for extensionless HTML navigation routes; return 404 for missing assets
+    const requestedExt = path.posix.extname(safePath);
+    const acceptsHtml = (req.headers.accept || "").includes("text/html");
+    if (!requestedExt && acceptsHtml) {
+      filePath = resolveContainedFile("/index.html");
+    }
+  }
+
+  if (!filePath) {
+    sendError(res, 404, "Not Found");
+    return;
   }
 
   const ext = path.extname(filePath).toLowerCase();
+  const baseName = path.basename(filePath);
   const contentType = MIME[ext] || "application/octet-stream";
+  const isHashedAsset = filePath.includes(`${path.sep}assets${path.sep}`);
   const cacheControl =
-    ext === ".html" || ext === ".json"
+    ext === ".html" || ext === ".json" || baseName === "encrypt.worker.js" || !isHashedAsset
       ? "no-cache"
       : "public, max-age=31536000, immutable";
 
-  res.writeHead(200, {
-    ...BASE_HEADERS,
-    "Content-Type": contentType,
-    "Cache-Control": cacheControl,
+  const stream = fs.createReadStream(filePath);
+  stream.on("open", () => {
+    res.writeHead(200, {
+      ...BASE_HEADERS,
+      "Content-Type": contentType,
+      "Cache-Control": cacheControl,
+    });
+    if (req.method === "HEAD") {
+      stream.destroy();
+      res.end();
+    } else {
+      stream.pipe(res);
+    }
   });
-  fs.createReadStream(filePath).pipe(res);
+  stream.on("error", () => {
+    sendError(res, 500, "Internal Server Error");
+  });
 });
 
 server.listen(PORT, "0.0.0.0", () => {

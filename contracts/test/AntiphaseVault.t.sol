@@ -79,6 +79,9 @@ contract AntiphaseVaultTest is TestFhevm {
 
     uint32 internal constant EPOCH_DURATION = 60;
     uint32 internal constant MIN_QUORUM = 2;
+    uint64 internal constant MIN_ACTIVE_BUY_USDC = 10_000_000; // $10 cUSDC
+    uint64 internal constant MIN_ACTIVE_SELL_WBNB = 20_000; // 0.02 cWBNB
+    uint48 internal constant RESERVE_WITHDRAW_DELAY = 1 hours;
 
     LocalUSDCMock internal usdc;
     LocalConfidentialUSDC internal cUSDC;
@@ -125,18 +128,20 @@ contract AntiphaseVaultTest is TestFhevm {
         cWBNB = new ConfidentialWBNB(wbnb);
 
         feed = new MockAggregatorV3(INITIAL_BNB_PRICE_E8);
-        oracle = new AntiphasePriceOracle(address(feed), 3600, INITIAL_BNB_PRICE_E6, false);
+        oracle = new AntiphasePriceOracle(address(feed), 3600);
 
-        reserve = new AntiphaseReserve(address(cUSDC), address(cWBNB));
+        reserve = new AntiphaseReserve(address(cUSDC), address(cWBNB), RESERVE_WITHDRAW_DELAY);
         vault = new AntiphaseVault(
             address(cUSDC),
             address(cWBNB),
             address(oracle),
             address(reserve),
             EPOCH_DURATION,
-            MIN_QUORUM
+            MIN_QUORUM,
+            MIN_ACTIVE_BUY_USDC,
+            MIN_ACTIVE_SELL_WBNB
         );
-        reserve.setVault(address(vault));
+        reserve.bindVault(address(vault));
 
         // Seed Reserve with generous testnet liquidity: 500,000 cUSDC and 1,000 cWBNB
         usdc.mint(address(this), 500_000_000_000);
@@ -768,27 +773,187 @@ contract AntiphaseVaultTest is TestFhevm {
     }
 
     // -------------------------------------------------------------------------
-    // 10. Oracle Staleness & Fallback Guard
+    // 10. Audit H-2 & L-6: Strict Live Oracle Freshness & Stale-Oracle Abort Escape Hatch
     // -------------------------------------------------------------------------
-    function test_OracleStalenessAndFallback() public {
+    function test_AuditH2_L6_StrictOracleFreshnessAndStaleAbortEscapeHatch() public {
         (uint64 p,, bool live) = oracle.getPriceE6();
         assertEq(p, INITIAL_BNB_PRICE_E6);
         assertTrue(live);
 
-        // Make feed stale -> reverts when fallback disabled
+        // Submit 2 active orders before deadline
+        _submitIntent(alice, 1, 463_430_000, 0);
+        _submitIntent(bob, 1, 0, 1_000_000);
+
+        // While oracle is fresh, abortEpochOnStaleOracle MUST revert
+        vm.warp(block.timestamp + EPOCH_DURATION + 1);
+        feed.setPrice(INITIAL_BNB_PRICE_E8, block.timestamp);
+        vm.expectRevert(AntiphaseVault.OracleIsLive.selector);
+        vault.abortEpochOnStaleOracle(1);
+
+        // Make Chainlink feed stale (> 1 hour) -> getPriceE6 & closeEpoch MUST revert (zero fallback!)
         vm.warp(block.timestamp + 3601);
         vm.expectRevert();
         oracle.getPriceE6();
 
-        // Enable fallback -> returns fallback transparently with isChainlinkLive = false
-        oracle.setOracleConfig(address(feed), 3600, 500_000_000, true);
-        (uint64 pf,, bool liveF) = oracle.getPriceE6();
-        assertEq(pf, 500_000_000);
-        assertFalse(liveF);
+        vm.expectRevert();
+        vault.closeEpoch(1);
+        assertEq(vault.currentEpochId(), 1, "epoch not rotated by reverted close");
+
+        // Permissionless stale-oracle abort rotates to Epoch 2 and refunds 100% privately
+        vault.abortEpochOnStaleOracle(1);
+        assertEq(vault.currentEpochId(), 2, "epoch cleanly rotated despite stale oracle");
+
+        vm.prank(alice);
+        vault.claim(1);
+        assertEq(decrypt(cUSDC.confidentialBalanceOf(alice), address(cUSDC), alicePk), 50_000_000_000);
     }
 
     // -------------------------------------------------------------------------
-    // 11. Fuzz Test (128 runs): Exact Conservation & Solvency Across Random Batches
+    // 11. Audit H-1: Strict Epoch Deadline Enforcement on submitIntent & executeScheduleSlice
+    // -------------------------------------------------------------------------
+    function test_AuditH1_DeadlineEnforcedOnSubmitAndScheduleSlice() public {
+        // Create schedule starting at Epoch 1
+        EncryptedInput memory sInp = encryptValues(tvUint64(100_000_000), tvUint64(0), address(vault), alice);
+        vm.prank(alice);
+        uint256 schedId = vault.createSchedule(sInp.externalEuint64At(0), sInp.externalEuint64At(1), sInp.inputProof(), 2, 1);
+
+        // Warp past closesAt -> BOTH submitIntent and executeScheduleSlice MUST revert
+        vm.warp(block.timestamp + EPOCH_DURATION);
+
+        EncryptedInput memory bInp = encryptValues(tvUint64(0), tvUint64(1_000_000), address(vault), bob);
+        vm.prank(bob);
+        vm.expectRevert();
+        vault.submitIntent(1, bInp.externalEuint64At(0), bInp.externalEuint64At(1), bInp.inputProof());
+
+        vm.expectRevert();
+        vault.executeScheduleSlice(schedId);
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. Audit H-3: Dust Sybil Quorum Bypass (1 micro-unit & $9.99) Rejected
+    // -------------------------------------------------------------------------
+    function test_AuditH3_DustSybilQuorumRejected() public {
+        // Fund sybil1 with 1 micro-USDC and sybil2 with $9.99 (just below $10 threshold)
+        _provisionTrader(sybil1, 1, 0);
+        _provisionTrader(sybil2, 9_999_999, 0);
+
+        _submitIntent(alice, 1, 1_500_000_000, 0); // $1,500 whale order (meets threshold)
+        _submitIntent(sybil1, 1, 1, 0); // 1 micro-USDC dust
+        _submitIntent(sybil2, 1, 9_999_999, 0); // $9.999999 below $10 threshold
+
+        (bool quorumMet, uint64 netWbnb, uint64 netUsdc,,) = _closeAndFinalizeEpoch(1);
+        assertFalse(quorumMet, "dust sybils must NOT satisfy minimum-notional quorum");
+        assertEq(netWbnb, 0, "netWbnb must stay masked to 0");
+        assertEq(netUsdc, 0, "netUsdc must stay masked to 0");
+
+        // Alice receives 100% encrypted refund
+        vm.prank(alice);
+        vault.claim(1);
+        assertEq(decrypt(cUSDC.confidentialBalanceOf(alice), address(cUSDC), alicePk), 50_000_000_000);
+    }
+
+    // -------------------------------------------------------------------------
+    // 13. Audit H-4 & M-1: Bind-Once Vault, Zero-Payment Guard, Timelocked Reserve Withdraw
+    // -------------------------------------------------------------------------
+    function test_AuditH4_M1_BindOnceVaultAndTimelockedReserveWithdraw() public {
+        // Owner cannot re-bind Reserve to a rogue vault
+        vm.expectRevert(abi.encodeWithSelector(AntiphaseReserve.VaultAlreadyBound.selector, address(vault)));
+        reserve.bindVault(eve);
+
+        // Zero-payment settlement reverts even if called by vault
+        vm.prank(address(vault));
+        vm.expectRevert(AntiphaseReserve.InvalidAmount.selector);
+        reserve.settleNetBuy(0, 1_000_000);
+
+        // Queue withdrawal -> cannot execute before timelock
+        reserve.queueWithdrawReserve(address(this), 1_000_000, 0);
+        vm.expectRevert();
+        reserve.executeWithdrawReserve();
+
+        // Enter Decrypting state -> withdrawal blocked even after timelock expires!
+        _submitIntent(alice, 1, 463_430_000, 0);
+        _submitIntent(bob, 1, 0, 1_000_000);
+        vm.warp(block.timestamp + EPOCH_DURATION + 1);
+        feed.setPrice(INITIAL_BNB_PRICE_E8, block.timestamp);
+        vault.closeEpoch(1);
+
+        vm.warp(block.timestamp + RESERVE_WITHDRAW_DELAY + 1);
+        vm.expectRevert(abi.encodeWithSelector(AntiphaseReserve.WithdrawBlockedDuringDecrypting.selector, 1));
+        reserve.executeWithdrawReserve();
+
+        // Finalize Epoch 1 -> decryptingEpochCount returns to 0 -> queued withdraw now succeeds
+        bytes32[3] memory raw = vault.getEpochDecryptHandles(1);
+        bytes32[] memory handles = new bytes32[](3);
+        handles[0] = raw[0];
+        handles[1] = raw[1];
+        handles[2] = raw[2];
+        (Plaintexts memory clear, bytes memory proof) = decryptPublicWithSignatures(handles);
+        vault.finalizeEpoch(1, clear.abiEncoded(), proof);
+
+        uint64 beforeUsdc = reserve.availableUsdc();
+        reserve.executeWithdrawReserve();
+        assertEq(reserve.availableUsdc(), beforeUsdc - 1_000_000);
+    }
+
+    // -------------------------------------------------------------------------
+    // 14. Audit L-3: Unopened Epoch IDs Cannot Be Closed or Aborted
+    // -------------------------------------------------------------------------
+    function test_AuditL3_UnopenedEpochReverts() public {
+        vm.expectRevert(abi.encodeWithSelector(AntiphaseVault.InvalidEpoch.selector, 0));
+        vault.closeEpoch(0);
+
+        vm.expectRevert(abi.encodeWithSelector(AntiphaseVault.InvalidEpoch.selector, 7));
+        vault.closeEpoch(7);
+
+        vm.expectRevert(abi.encodeWithSelector(AntiphaseVault.InvalidEpoch.selector, 7));
+        vault.abortEpochOnStaleOracle(7);
+    }
+
+    // -------------------------------------------------------------------------
+    // 15. Audit L-5: createSchedule 64-Bit Multiplication Clamps Safely Without Wraparound
+    // -------------------------------------------------------------------------
+    function test_AuditL5_ScheduleOverflowClampedSafely() public {
+        // Attempt huge slice (2^63) * 3 slices which previously wrapped modulo 2^64.
+        // Now clamped to floor(uint64.max / 3), which exceeds Alice's balance so ERC-7984 safely escrows 0 (no wrap!).
+        uint64 hugeSlice = uint64(1) << 63;
+        EncryptedInput memory inp = encryptValues(tvUint64(hugeSlice), tvUint64(0), address(vault), alice);
+        vm.prank(alice);
+        uint256 schedId = vault.createSchedule(inp.externalEuint64At(0), inp.externalEuint64At(1), inp.inputProof(), 3, 1);
+
+        (,,,,, euint64 sliceBuy,, euint64 remBuy,) = vault.schedules(schedId);
+        // Because clamped total (uint64.max - 0) > Alice balance ($50k), ERC-7984 transferred 0 cleanly (no accidental partial wrap!)
+        assertEq(decrypt(remBuy, address(vault), alicePk), 0, "clamped overflow must never wrap into unintended transfer");
+        assertEq(decrypt(sliceBuy, address(vault), alicePk), 0);
+        assertEq(decrypt(cUSDC.confidentialBalanceOf(alice), address(cUSDC), alicePk), 50_000_000_000);
+    }
+
+    // -------------------------------------------------------------------------
+    // 16. Audit L-4: Re-Granting Audit Access After Second Submission & Claim Refreshes ACL
+    // -------------------------------------------------------------------------
+    function test_AuditL4_AuditGrantRefreshAfterLaterSubmissionAndClaim() public {
+        _submitIntent(alice, 1, 200_000_000, 0);
+        vm.prank(alice);
+        vault.grantAuditAccess(1, auditor);
+
+        // Alice submits a second slice in the same epoch + Bob submits opposing side
+        _submitIntent(alice, 1, 263_430_000, 0);
+        _submitIntent(bob, 1, 0, 1_000_000);
+
+        _closeAndFinalizeEpoch(1);
+        vm.prank(alice);
+        vault.claim(1);
+
+        // Re-grant refreshes ACL on BOTH accumulated input handle and claimed receipt handles
+        vm.prank(alice);
+        vault.grantAuditAccess(1, auditor);
+
+        (,, bytes32 hBuy,, , bytes32 hOutWbnb) = vault.getPositionHandles(1, alice);
+        assertEq(decrypt(euint64.wrap(hBuy), address(vault), auditorPk), 463_430_000);
+        assertEq(decrypt(euint64.wrap(hOutWbnb), address(vault), auditorPk), 1_000_000);
+    }
+
+    // -------------------------------------------------------------------------
+    // 17. Fuzz Test (128 runs): Exact Conservation & Solvency Across Random Batches
     // -------------------------------------------------------------------------
     function testFuzz_ConservationAndSolvency(
         uint64 buyA,
@@ -796,11 +961,10 @@ contract AntiphaseVaultTest is TestFhevm {
         uint64 buyC,
         uint64 priceE6
     ) public {
-        // Realistic bounds within Reserve capacity (1,000 WBNB & $500k USDC):
-        // At min price $20/BNB, max total buy ($15,000) requires <= 750 WBNB < 1,000 WBNB reserve.
+        // Realistic bounds above minimum active notional ($10 / 0.02 BNB) and within Reserve capacity:
         priceE6 = uint64(bound(priceE6, 20_000_000, 2_000_000_000));
-        buyA = uint64(bound(buyA, 1_000_000, 10_000_000_000));
-        sellB = uint64(bound(sellB, 10_000, 80_000_000));
+        buyA = uint64(bound(buyA, MIN_ACTIVE_BUY_USDC, 10_000_000_000));
+        sellB = uint64(bound(sellB, MIN_ACTIVE_SELL_WBNB, 80_000_000));
         buyC = uint64(bound(buyC, 0, 5_000_000_000));
 
         feed.setPrice(int256(uint256(priceE6) * 100), block.timestamp);

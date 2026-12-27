@@ -1,6 +1,6 @@
-# Judges' 3-Minute Verification Guide — Antiphase
+# Judges' 3-Minute Verification Guide — Antiphase v2.0
 
-Everything below is **live on BNB Smart Chain Testnet (Chain ID 97)**, verified **exact-match on Sourcify**, and reproducible locally with `forge test -vv`.
+Everything below is **live on BNB Smart Chain Testnet (Chain ID 97)**, verified **5/5 `exact_match` on Sourcify**, and reproducible locally with `forge test -vv` (**18/18 tests + 128 fuzz runs**).
 
 ---
 
@@ -8,66 +8,62 @@ Everything below is **live on BNB Smart Chain Testnet (Chain ID 97)**, verified 
 
 1. Open the live web desk: **`https://antiphase.cloud.run`** (no wallet needed).
 2. Confirm the top telemetry bar reads live BSC Testnet state directly from on-chain RPC:
-   - Live **Chainlink `BNB/USD`** price from `AntiphasePriceOracle` (`0x54F5dE5A188A8254aa47d4A18f4572eB00983e0E`)
-   - Live active **Epoch ID**, countdown timer, and **Reserve** inventory
-3. Drag the **Antiphase Signal Analyzer** sliders or click `EP #1 · 100% COW`, `EP #2 · PARTIAL`, and `EP #3 · SYBIL` to see how opposing encrypted BUY/SELL TWAP waves cancel to `0.00` public residual before reaching external liquidity.
-4. Click the **`Proofs`** tab to inspect all live multi-wallet BSC Testnet transactions, exact on-chain gas/log parity across BUY/SELL/DECOY, and Foundry HCU measurements.
-5. Click the **`Contracts`** tab for direct **Sourcify Exact Match** and **BscScan Testnet** links to all 5 deployed contracts.
+   - Live **Chainlink `BNB/USD`** price from the ownerless, immutable `AntiphasePriceOracle` (`0x5BCE5ecf370e581D328A5189EdE0Cde8C8c06016`, `<= 1h` freshness, zero fallback)
+   - Live active **Epoch ID**, strict deadline countdown, **Reserve** inventory, and last synced block number
+3. Interact with the **Antiphase Signal Analyzer** (simulation model illustrating how opposing encrypted waves cancel to `0.00` public residual before external liquidity).
+4. Click **`Proofs`** to inspect recorded live v2.0 BSC Testnet transactions, measured gas/log deltas across BUY/SELL/DECOY, and Foundry HCU headroom (`45.8%` max depth vs `5M` Chain 97 cap).
+5. Click **`Contracts`** to confirm automatic on-chain wiring verification and direct **Sourcify Exact Match** + **BscScan Testnet** links for all 5 deployed v2.0 contracts.
 
 ---
 
-## 2. Live BSC Testnet Multi-Wallet Transaction Proofs (Executed Dec 26, 2026)
+## 2. Live BSC Testnet Multi-Wallet Proofs (v2.0 · Executed Dec 27, 2026)
 
-Oracle snapshot at execution: **Chainlink `BNB/USD` = `$463.427827`** (`isChainlinkLive = true`).
+Oracle snapshot at execution: **Chainlink `BNB/USD` = `$466.201433`** (`isChainlinkLive = true`).
 
-### Epoch #1 — 100% Antiphase CoW Cancellation + Zero-Leakage On-Chain Proof
-- **Alice BUY (`$463.427827` cUSDC):** [`0x721616b5…7b5cf456`](https://testnet.bscscan.com/tx/0x721616b58e5c83a8267adffac9ad7e7157f4a1c32f0e1485bf0ccf0d7b5cf456) — `1,546,495 gas`, `55 logs`
-- **Bob SELL (`1.000000` cWBNB):** [`0xa0f140e7…218b2395`](https://testnet.bscscan.com/tx/0xa0f140e7885e225568f9ff1d6d64d9eb1001427db10305839d7e6e08218b2395) — `1,546,519 gas`, `55 logs` *(+24 gas = 2 non-zero random bytes in ZKPoK calldata, 0 execution diff)*
-- **Charlie DECOY (`0, 0`):** [`0x764b1248…64858bc`](https://testnet.bscscan.com/tx/0x764b1248cbfbe4cb8a047090a2df79fae6d85e596f15b8ebc944b236a64858bc) — `1,546,495 gas`, `55 logs` *(exact `0` gas diff vs BUY!)*
-- **`closeEpoch(1)`:** [`0x80a76b99…b59dc1d`](https://testnet.bscscan.com/tx/0x80a76b99c6191100745bded4bd54972f5b08947e236ca0ea91a006ff2b59dc1d)
-- **Live Zama KMS Public Decrypt (`11.55s`):** `(quorumMet = true, netWbnb = 0, netUsdc = 0)`
-- **`finalizeEpoch(1)`:** [`0x280bdf41…98149ab5`](https://testnet.bscscan.com/tx/0x280bdf41593577129a0dc63ec2c96af2ab0f8e17a9e332f01ff9eb7498149ab5) — **Reserve touched `0` times!**
-- **Constant-Path Claims (EXACT `0` gas diff & `0` log diff across BUY, SELL, DECOY!):**
-  - Alice (`BUY`): [`0x3fad43b8…cf34f92`](https://testnet.bscscan.com/tx/0x3fad43b86d66977a19d334079f2b20fc6ec4c574469432639ea118085cf34f92) — **`843,776 gas`, `35 logs`**
-  - Bob (`SELL`): [`0xa4c6a271…218566d`](https://testnet.bscscan.com/tx/0xa4c6a2714a17a5711521cd29106f58cfe867a72e1b49bbdc5878a7db0218566d) — **`843,776 gas`, `35 logs`**
-  - Charlie (`DECOY`): [`0xee4b60c9…0f1d55c5`](https://testnet.bscscan.com/tx/0xee4b60c97c20596fc67d3e6128601f796cb0adab3470c8003d2e70120f1d55c5) — **`843,776 gas`, `35 logs`**
+### Epoch #2 — 100% Antiphase CoW Cancellation + Constant-Path On-Chain Proof
+- **Alice BUY (`$466.201433` cUSDC):** [`0x938f5694…876ed81b2`](https://testnet.bscscan.com/tx/0x938f5694887ef0659d84107771bd6c03916f00fd383be8958da24fb876ed81b2) — `1,545,759 gas`, `55 logs`
+- **Bob SELL (`1.000000` cWBNB):** [`0x4de781d1…ff721da12`](https://testnet.bscscan.com/tx/0x4de781d1c050af71a495146fb938dc85e27771e1c78e763f0db31f2ff721da12) — `1,545,747 gas`, `55 logs`
+- **Charlie DECOY (`0, 0`):** [`0x808693b5…62aec8d53`](https://testnet.bscscan.com/tx/0x808693b513efa6995620ef01bf2971d52f3361e2ce252ba99dbc6d062aec8d53) — `1,545,735 gas`, `55 logs` *(Δ 0 logs; ≤ 24 gas ZKPoK calldata byte variance)*
+- **`closeEpoch(2)`:** [`0x5115d423…12d33fda76`](https://testnet.bscscan.com/tx/0x5115d4238e117d7fcb975e69082f149fafd6e5e9e1fb446f71366e12d33fda76)
+- **Live Zama KMS Public Decrypt (`11.35s`):** `(quorumMet = true, netWbnb = 0, netUsdc = 0)`
+- **`finalizeEpoch(2)`:** [`0x56e36830…4af6a70bf`](https://testnet.bscscan.com/tx/0x56e36830899091b68995fa44ddffc33724ed1140cff7a4455ae2c774af6a70bf) — **Reserve touched `0` times!**
+- **Constant-Path Claims (EXACT `0` gas diff & `0` log-count diff across BUY, SELL, DECOY!):**
+  - Alice (`BUY`): [`0x73fc599a…77a36887c`](https://testnet.bscscan.com/tx/0x73fc599aaaede43763c72fa8fcad08abc37c271835197b2065e7e9d77a36887c) — **`846,533 gas`, `35 logs`**
+  - Bob (`SELL`): [`0x74a928fe…ae74de34bd`](https://testnet.bscscan.com/tx/0x74a928fecc58a1472460f8e56e73e1105eaf27f70bfae815bc829bae74de34bd) — **`846,533 gas`, `35 logs`**
+  - Charlie (`DECOY`): [`0xf0431542…4ce4cc33754`](https://testnet.bscscan.com/tx/0xf043154285e16c2657595ee8995f1ae74dacb319556a645bb4e384ce4cc33754) — **`846,533 gas`, `35 logs`**
 - **Live EIP-712 User Decrypt & Scoped Audit ACL:**
-  - Alice decrypted receipt: `inputUsdc = 463,427,827` (`$463.427827`), `receivedWbnb = 1,000,000` (`1.000000 cWBNB`).
-  - Unauthorized Auditor rejected by live Zama KMS/ACL (`Account 0x534a...6aFB is not entitled to decrypt`).
-  - Alice called `grantAuditAccess(1, auditor)`: [`0xc6e2ce5b…dc0f48c3`](https://testnet.bscscan.com/tx/0xc6e2ce5b2d2c06ffee030bd9a3750c727371559b3068f06198f79d89dc0f48c3) → Auditor decrypted exact receipt (`463427827` / `1000000`) while remaining locked out of wallet balances & other epochs.
+  - Positive control: Alice decrypted exact receipt (`466,201,433` cUSDC → `1,000,000` cWBNB).
+  - Negative control: Unauthorized Auditor strictly rejected by live Zama ACL (`Account 0xb849…0DFC is not entitled to decrypt`).
+  - Alice called `grantAuditAccess(2, auditor)`: [`0xba7dfb00…08099919c`](https://testnet.bscscan.com/tx/0xba7dfb00b8bdd5bb00a9f4236306fe92b808bc6e64e170adf2a5c7e08099919c) → Auditor decrypted exact receipt (`466201433` / `1000000`) while staying locked out of wallet balances & other epochs.
 
-### Epoch #2 — Partial CoW + Residual Reserve Settlement
-- Alice BUY `2.0` BNB eq (`$926.86`) + Bob SELL `0.5` cWBNB → `0.5` cWBNB cancelled internally in Antiphase CoW, ONLY `1.500000` cWBNB net residual decrypted by live Zama KMS (`12.92s`) and filled by `AntiphaseReserve`:
-  - `closeEpoch(2)`: [`0x26f9e0b9…dd4173d7`](https://testnet.bscscan.com/tx/0x26f9e0b98f65dfa600092be58a7d18f8b2a04a36fd177643c937462bdd4173d7)
-  - `finalizeEpoch(2)`: [`0x26f2d1eb…6a76765f`](https://testnet.bscscan.com/tx/0x26f2d1eb0eb2856e25ca8b82c4b2b2c816a56424c81ec115013fc9b26a76765f)
+### Epoch #4 — Partial CoW + Residual Reserve Settlement
+- Alice BUY `2.0` BNB eq + Bob SELL `0.5` cWBNB → `0.5` cWBNB cancelled internally, ONLY `1.500000` cWBNB net residual decrypted by live Zama KMS (`13.48s`) and filled by `AntiphaseReserve`:
+  - `closeEpoch(4)`: [`0xb7811e02…c0153098`](https://testnet.bscscan.com/tx/0xb7811e02bd0a738d07822b0c64ca98b1f7ee22cc1101bca30b854158c0153098)
+  - `finalizeEpoch(4)`: [`0x062f4950…6a9e16a86`](https://testnet.bscscan.com/tx/0x062f4950e712cfd537546385a0a7d1e6c68cae467d91b8a1d162e1d6a9e16a86)
+  - Claims: [`0x32ee3925…cb2da964c`](https://testnet.bscscan.com/tx/0x32ee3925c567482162844de248d91c7f50ebd51f40a0e0a94eed1c2cb2da964c) · [`0x8afc3e27…7adf56b7`](https://testnet.bscscan.com/tx/0x8afc3e2709482aa4528f4ffca51d36c7a1a96d881487f407b6c3c1b37adf56b7)
 
-### Epoch #3 — Live Sybil Decoy Probing Defense
-- Alice BUY (`1.0` BNB eq) + Charlie DECOY (`0, 0`) → public `submissionCount == 2 >= minActiveQuorum(2)`, but encrypted `activeOrderCount == 1 < 2`:
-  - `closeEpoch(3)`: [`0x8b826927…062964cb`](https://testnet.bscscan.com/tx/0x8b826927bd7f499d7fbc3f8a3264b315a037d7f563efe155ca0ca1ad062964cb)
-  - Live Zama KMS Public Decrypt (`13.52s`): **`(quorumMet = false, netWbnb = 0, netUsdc = 0)`** — 0 bits leaked!
-  - `finalizeEpoch(3)` (Aborted): [`0xcf95bc05…519a0e2`](https://testnet.bscscan.com/tx/0xcf95bc055ca894ae86d92c8090ee8eb7eb992674675b2837559114105519a0e2)
-  - Alice 100% encrypted refund: [`0x00aab5bd…9c90908c9`](https://testnet.bscscan.com/tx/0x00aab5bd1658edfc71d843f38cd4166b11ba8dbb4acfcb6415cc5f19c90908c9)
+### Epoch #6 — Live Dust Sybil (`1 micro-USDC`) Probing Defense + Verified 100% Refund
+- Whale BUY (`$466.201433` cUSDC) + DustSybil (`0.000001` cUSDC — below `$10` active quorum floor) → public `submissionCount == 2`, but encrypted thresholded `activeOrderCount == 1 < 2`:
+  - Live Zama KMS Public Decrypt (`12.32s`): **`(quorumMet = false, netWbnb = 0, netUsdc = 0)`** — 0 bits leaked!
+  - Exact 100% encrypted refund (`466,201,433` cUSDC) claimed and **decrypted live via Zama KMS** to verify exact balance return (full tx hashes in [`deployments/bsc-testnet-e2e-proof.json`](./deployments/bsc-testnet-e2e-proof.json)).
 
-### Live Multi-Epoch Encrypted TWAP Schedules
-- **Schedule #1 (4-Epoch BUY TWAP, `0.5` BNB eq / slice):** [`0x9843c2af…10818312`](https://testnet.bscscan.com/tx/0x9843c2af3d183dac68c34d70f7e5d5434d83009ff25dbecf7da5797c10818312)
-- **Schedule #2 (4-Epoch SELL TWAP, `0.5` cWBNB / slice):** [`0x3b170cb7…3ca6f406`](https://testnet.bscscan.com/tx/0x3b170cb7c0569cd0d1dd0a66e866db2258225ae9c2aa1867b00d2b573ca6f406)
-- **Permissionless Slice 1 Drips into Epoch #4:** [`0x3876a11d…3d95673`](https://testnet.bscscan.com/tx/0x3876a11d1c0c0ebf8871b2b4800b8765bc17e9a9f74205b38ce43ed573d95673) · [`0x678549b7…18f13196`](https://testnet.bscscan.com/tx/0x678549b7355c914830261dd58f38ea006acf39e3aaa26332feac6f2218f13196)
-- **Schedule #5 (16-Epoch BUY TWAP, `~233.09` cUSDC / slice, Epoch #9+):** [`0x5d6a4bad…446cd32d`](https://testnet.bscscan.com/tx/0x5d6a4badb3f2b56d08d7b37588a53056b0afdc35ea4ee28bd20f0f74446cd32d) · Slice 1 dripped into Epoch #9: [`0x1da7f30a…847e6ad2c`](https://testnet.bscscan.com/tx/0x1da7f30a5612550a642785579e17f80975312cecd1b9a68f0ff3185847e6ad2c)
-- **Schedule #6 (16-Epoch SELL TWAP, `0.5` cWBNB / slice, Epoch #9+):** [`0x2758dc1a…26eda70e`](https://testnet.bscscan.com/tx/0x2758dc1a21bfa720e50fb4c4e13ad03ddba310daf04cf0ec2bbe541a26eda70e) *(due immediately in Epoch #9 for 1-click judge testing)*
+### Live 16-Epoch Opposing Encrypted TWAP Schedules (Epoch #8+)
+- **Schedule #1 (16-Epoch BUY TWAP, `0.5` BNB eq / slice, owner `0x6003…9505`):** [`0x8f5eeb2c…f9f913aa`](https://testnet.bscscan.com/tx/0x8f5eeb2c29a6b2a8802bbe8193faae4befc87de94e7db249c1899ee4f9f913aa) · Slice 1 dripped into Epoch #8: [`0x5128b9da…ccc4271c`](https://testnet.bscscan.com/tx/0x5128b9da63aa1d05342c1c90a486b66f763edf231505e507e2a884a0ccc4271c)
+- **Schedule #2 (16-Epoch SELL TWAP, `0.5` cWBNB / slice, owner `0xbb29…C61E`):** [`0x7bf7ccf5…bfa46b5b1`](https://testnet.bscscan.com/tx/0x7bf7ccf5bec30f044605bf7faafbd0e9d26c803efe3fd990055104ebfa46b5b1) *(16 full slices ready for permissionless judge dripping)*
 
 ---
 
 ## 3. Interactive Testnet Walkthrough with MetaMask / Rabby (2 Minutes)
 
-1. Connect a wallet on **BSC Testnet (Chain ID 97)** (the app offers 1-click network switching).
-2. Click the 3 one-click setup buttons in the **Testnet ERC-7984 Readiness** bar:
-   - `1. MINT 2,000 cUSDC` (mints Zama official `USDCMock` and wraps into official `cUSDCMock`)
-   - `2. MINT 5 cWBNB` (mints `WBNBMock` and wraps into `ConfidentialWBNB`)
-   - `3. APPROVE OPERATOR` (`setOperator` on both ERC-7984 tokens)
-3. Submit a `BUY`, `SELL`, or `DECOY (0, 0)` slice (or create a multi-epoch `TWAP Schedule`) — encryption runs directly in your browser via `@zama-fhe/sdk@3.10.0`.
-4. After the 45-second epoch elapses, click `1. CLOSE EPOCH`, `2. FETCH KMS PROOF & FINALIZE`, and `3. CLAIM FILL / REFUND`.
-   - **Testing alone?** An epoch settles only with 2 or more active wallets. Click `EXECUTE SLICE` on a due schedule to add active wallets, or submit from a second wallet. A single order is refunded in full (`Aborted`), and step 2 is skipped if nobody else submitted.
-5. Open **`Audit`** to sign an EIP-712 permit and decrypt your private receipt or grant scoped single-epoch access to an auditor wallet.
+1. Connect a wallet on **BSC Testnet (Chain ID 97)** (the app verifies on-chain contract wiring automatically before enabling writes).
+2. Complete the 3 setup steps in **Testnet ERC-7984 Readiness**:
+   - `1. MINT 2,000 cUSDC` (exact amount-limited approval to Zama's `cUSDCMock`)
+   - `2. MINT 5 cWBNB` (exact amount-limited approval to `ConfidentialWBNB`)
+   - `3. APPROVE 30D OP` (30-day bounded operator approval, revocable anytime with `REVOKE OP`)
+3. If the current 90-second epoch window has elapsed, click **`CLOSE ELAPSED EPOCH`** to rotate cleanly into a fresh 90-second open epoch.
+4. Submit a `BUY` (`>= $10` for active quorum), `SELL` (`>= 0.02 cWBNB`), or `DECOY (0, 0)` slice — both browser balance preflight and on-chain execution are side-independent.
+5. **Testing alone?** Click `EXECUTE SLICE` on Schedule `#1` or `#2` (16-slice opposing schedules) to satisfy `k >= 2` quorum, then after the 90s deadline click `1. CLOSE EPOCH`, `2. FINALIZE KMS`, and `3. CLAIM / REFUND`.
+6. Open **`Audit`** to sign an EIP-712 permit and decrypt your private receipt or grant/refresh scoped single-epoch access to a non-zero auditor address.
 
 ---
 
@@ -78,4 +74,4 @@ npm install --legacy-peer-deps
 forge test -vv
 ```
 
-All **12/12 tests** pass (including **128/128 solvency fuzz runs**, exact HCU metering against BSC Testnet 20M/5M limits, Sybil decoy probing, single-wallet repeat-submit quorum defense, ERC-7984 over-balance griefing, forged KMS signature rejection, timeout escape hatch, and scoped auditor ACL enforcement).
+All **18/18 test functions** pass (including **128/128 solvency fuzz runs**, strict deadline enforcement, stale-oracle abort escape hatch, dust Sybil rejection, bind-once vault & timelocked reserve withdrawal, unopened epoch guard, 64-bit schedule overflow clamping, audit ACL refresh, and HCU headroom checks).

@@ -5,7 +5,6 @@ import {
   fallback,
   http,
   parseEther,
-  isAddress,
 } from "viem";
 import { bscTestnet as viemBscTestnet } from "viem/chains";
 import { ZamaSDK, memoryStorage } from "@zama-fhe/sdk";
@@ -18,6 +17,7 @@ import {
   BSC_TESTNET_RPC,
   BSCSCAN_BASE,
   SOURCIFY_REPO_BASE,
+  MAX_UINT64,
   EPOCH_STATUS_LABELS,
   ERC20_ABI,
   WRAPPER_ABI,
@@ -26,15 +26,20 @@ import {
   VAULT_ABI,
   shortHex,
   isZeroHandle,
+  isNonZeroAddress,
+  isTxHash,
+  escHtml,
+  parseUnits6,
   fmtE6,
 } from "./config.js";
 import { initOscilloscope } from "./oscilloscope.js";
 
-const MAX_UINT48 = 281474976710655;
-const MAX_UINT256 = (1n << 256n) - 1n;
+const THIRTY_DAYS_SEC = 30 * 24 * 60 * 60;
+const DECRYPT_TIMEOUT_SEC = 3600;
 
 const state = {
   deploy: null,
+  wiringVerified: false,
   proof: null,
   hcu: null,
   publicClient: createPublicClient({
@@ -46,22 +51,26 @@ const state = {
   }),
   walletClient: null,
   account: null,
+  walletChainId: null,
   zamaSdk: null,
-  priceE6: 463_430_000,
-  isChainlinkLive: true,
+  priceE6: 0n,
+  oracleUpdatedAt: 0,
+  isChainlinkLive: false,
+  lastSyncedBlock: 0n,
   chainClockOffset: 0,
-  currentEpochId: 1,
+  currentEpochId: 0,
   currentEpochClosesAt: 0,
-  currentEpochSubs: 0,
-  currentEpochMinQuorum: 2,
-  amountTouched: false,
+  minActiveBuyUsdc: 10_000_000n,
+  minActiveSellWbnb: 20_000n,
   inspectedEpochId: 1,
   inspectedEpoch: null,
-  inspectedPosition: null,
+  inspectedLoading: false,
+  lookupScheduleId: null,
   mode: "single",
   side: "buy",
   busy: false,
   epochLoadSeq: 0,
+  decryptSeq: 0,
   lastReceiptHandles: null,
 };
 
@@ -71,20 +80,113 @@ function chainNowSec() {
   return Math.floor(Date.now() / 1000) + state.chainClockOffset;
 }
 
-function setBanner(html, tone = "info") {
+function makeExplorerLinkNode(href, label) {
+  const a = document.createElement("a");
+  a.href = href;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  a.className = "mono";
+  a.textContent = label;
+  return a;
+}
+
+/**
+ * XSS-safe status banner builder: accepts a plain string or an array of
+ * string | { tx: hash, label? } | { addr: address, label? } | { mono: text } segments.
+ * Never assigns raw external strings to innerHTML (closes Web H2).
+ */
+function setBanner(content, tone = "info") {
   const el = $("status-banner");
   if (!el) return;
   el.className = `status-banner ${tone === "ok" ? "ok" : tone === "err" ? "err" : ""}`;
-  el.innerHTML = html;
+  el.textContent = "";
+
+  const parts = Array.isArray(content) ? content : [content];
+  for (const part of parts) {
+    if (part == null) continue;
+    if (typeof part === "string") {
+      el.appendChild(document.createTextNode(part));
+    } else if (part.tx && isTxHash(part.tx)) {
+      el.appendChild(makeExplorerLinkNode(`${BSCSCAN_BASE}/tx/${part.tx}`, part.label || shortHex(part.tx, 10, 8)));
+    } else if (part.addr && isNonZeroAddress(part.addr)) {
+      el.appendChild(makeExplorerLinkNode(`${BSCSCAN_BASE}/address/${part.addr}`, part.label || shortHex(part.addr, 8, 6)));
+    } else if (part.mono != null) {
+      const span = document.createElement("span");
+      span.className = "mono";
+      span.textContent = String(part.mono);
+      el.appendChild(span);
+    }
+  }
   el.classList.remove("hidden");
 }
 
-function txLink(hash, label = null) {
-  return `<a href="${BSCSCAN_BASE}/tx/${hash}" target="_blank" rel="noopener noreferrer" class="mono">${label || shortHex(hash, 10, 8)}</a>`;
+function txLinkHtml(hash, label = null) {
+  if (!isTxHash(hash)) return `<span class="mono muted">${escHtml(label || "invalid tx")}</span>`;
+  return `<a href="${BSCSCAN_BASE}/tx/${hash}" target="_blank" rel="noopener noreferrer" class="mono">${escHtml(
+    label || shortHex(hash, 10, 8)
+  )}</a>`;
 }
 
-function addrLink(addr, label = null) {
-  return `<a href="${BSCSCAN_BASE}/address/${addr}" target="_blank" rel="noopener noreferrer" class="mono">${label || shortHex(addr, 8, 6)}</a>`;
+function addrLinkHtml(addr, label = null) {
+  if (!isNonZeroAddress(addr)) return `<span class="mono muted">${escHtml(label || "invalid addr")}</span>`;
+  return `<a href="${BSCSCAN_BASE}/address/${addr}" target="_blank" rel="noopener noreferrer" class="mono">${escHtml(
+    label || shortHex(addr, 8, 6)
+  )}</a>`;
+}
+
+function parsePositiveIntString(raw, fieldName = "Epoch ID") {
+  const s = String(raw ?? "").trim();
+  if (!/^[1-9]\d*$/.test(s)) {
+    throw new Error(`${fieldName} must be a positive integer.`);
+  }
+  const v = BigInt(s);
+  if (v > (1n << 64n) - 1n) throw new Error(`${fieldName} is out of range.`);
+  return v;
+}
+
+function setBusy(flag) {
+  state.busy = Boolean(flag);
+  const lockIds = [
+    "input-amount",
+    "input-slices",
+    "btn-faucet-usdc",
+    "btn-faucet-wbnb",
+    "btn-approve-ops",
+    "btn-revoke-ops",
+    "btn-submit-intent",
+    "btn-user-decrypt",
+    "btn-grant-audit",
+  ];
+  for (const id of lockIds) {
+    const el = $(id);
+    if (!el) continue;
+    if (flag) {
+      el.disabled = true;
+    }
+  }
+  document.querySelectorAll("[data-mode], [data-side], [data-bnb-eq]").forEach((b) => {
+    b.disabled = Boolean(flag);
+  });
+  if (!flag) {
+    syncWalletActionStates();
+    updateComposerUI();
+    updateEpochActionButtons();
+  }
+}
+
+function clearReceiptOutput(msg = 'Enter an Epoch ID and click "READ CIPHERTEXT HANDLES".') {
+  state.decryptSeq += 1;
+  state.lastReceiptHandles = null;
+  const box = $("receipt-output");
+  if (!box) return;
+  box.textContent = "";
+  const title = document.createElement("div");
+  title.className = "h-title";
+  title.textContent = "POSITION & RECEIPT CIPHERTEXTS";
+  const p = document.createElement("p");
+  p.className = "muted";
+  p.textContent = msg;
+  box.append(title, p);
 }
 
 function switchTab(tabName) {
@@ -98,7 +200,6 @@ function switchTab(tabName) {
   });
 }
 
-// The SDK reads walletClient.account on every call, public decryption included, so it always needs a connected wallet.
 function getZamaSdk() {
   if (!state.walletClient || !state.account) {
     throw new Error("Connect a BSC Testnet wallet first.");
@@ -121,12 +222,19 @@ function getZamaSdk() {
   return state.zamaSdk;
 }
 
+async function readWalletChainId() {
+  if (!window.ethereum) return null;
+  const hex = await window.ethereum.request({ method: "eth_chainId" });
+  const parsed = Number.parseInt(hex, 16);
+  state.walletChainId = Number.isFinite(parsed) ? parsed : null;
+  return state.walletChainId;
+}
+
 async function ensureBscTestnet() {
   if (!window.ethereum) {
     throw new Error("No EVM wallet detected (install MetaMask, Rabby, or OKX Wallet).");
   }
-  const chainHex = await window.ethereum.request({ method: "eth_chainId" });
-  if (parseInt(chainHex, 16) === BSC_TESTNET_CHAIN_ID) return;
+  if ((await readWalletChainId()) === BSC_TESTNET_CHAIN_ID) return;
 
   try {
     await window.ethereum.request({
@@ -151,6 +259,33 @@ async function ensureBscTestnet() {
       throw err;
     }
   }
+
+  // Re-verify active wallet chain after switch/add (closes Web L2)
+  const finalChain = await readWalletChainId();
+  if (finalChain !== BSC_TESTNET_CHAIN_ID) {
+    throw new Error(`Wallet is on Chain ID ${finalChain ?? "unknown"}; switch to BSC Testnet (97).`);
+  }
+}
+
+function canWriteOnChain() {
+  return Boolean(state.account && state.deploy && state.wiringVerified && !state.busy);
+}
+
+function syncWalletActionStates() {
+  const ready = canWriteOnChain();
+  [
+    "btn-faucet-usdc",
+    "btn-faucet-wbnb",
+    "btn-approve-ops",
+    "btn-revoke-ops",
+    "btn-submit-intent",
+    "btn-user-decrypt",
+    "btn-grant-audit",
+  ].forEach((id) => {
+    const el = $(id);
+    if (el) el.disabled = !ready;
+  });
+  updateEpochActionButtons();
 }
 
 async function connectWallet() {
@@ -161,48 +296,35 @@ async function connectWallet() {
     if (!nextAcc) return;
     bindWalletAccount(nextAcc);
     await refreshWalletReadiness();
-    await loadSchedules();
-    await loadInspectedEpoch(state.inspectedEpochId);
-    setBanner(`Wallet connected on BSC Testnet (Chain 97): <span class="mono">${shortHex(nextAcc, 10, 8)}</span>`, "ok");
+    setBanner(["Wallet connected on BSC Testnet (Chain 97): ", { mono: shortHex(nextAcc, 10, 8) }], "ok");
   } catch (err) {
-    setBanner(`Wallet connection error: ${err.shortMessage || err.message}`, "err");
+    setBanner(`Wallet connection error: ${err?.shortMessage || err?.message || "unknown error"}`, "err");
   }
 }
 
 function bindWalletAccount(addr) {
-  if (state.account && addr && state.account.toLowerCase() === addr.toLowerCase()) return;
-  const prevAccount = state.account;
-  state.account = addr || null;
+  const normalized = isNonZeroAddress(addr) ? addr : null;
+  if (state.account && normalized && state.account.toLowerCase() === normalized.toLowerCase()) return;
+  state.account = normalized;
   state.zamaSdk = null;
-  state.walletClient = addr
+  state.walletClient = normalized
     ? createWalletClient({
-        account: addr,
+        account: normalized,
         chain: viemBscTestnet,
         transport: custom(window.ethereum),
       })
     : null;
 
+  // Immediately clear any previously decrypted plaintext receipts on identity switch (closes Web M2)
+  clearReceiptOutput();
+
   const btn = $("btn-connect");
-  if (btn) btn.textContent = addr ? shortHex(addr, 6, 4) : "Connect Wallet";
+  if (btn) btn.textContent = normalized ? shortHex(normalized, 6, 4) : "Connect Wallet";
 
-  [
-    "btn-faucet-usdc",
-    "btn-faucet-wbnb",
-    "btn-approve-ops",
-    "btn-submit-intent",
-    "btn-user-decrypt",
-    "btn-grant-audit",
-  ].forEach((id) => {
-    const el = $(id);
-    if (el) el.disabled = !addr || !state.deploy;
-  });
-
-  const traderInput = $("receipt-trader-addr");
-  if (traderInput && (!traderInput.value || traderInput.value.toLowerCase() === (prevAccount || "").toLowerCase())) {
-    traderInput.value = addr || "";
+  if (normalized && $("receipt-trader-addr") && !$("receipt-trader-addr").value) {
+    $("receipt-trader-addr").value = normalized;
   }
-  state.lastReceiptHandles = null;
-  updateEpochActionButtons();
+  syncWalletActionStates();
 }
 
 async function refreshWalletReadiness() {
@@ -210,11 +332,21 @@ async function refreshWalletReadiness() {
   if (!el) return;
   if (!state.account || !state.deploy) {
     el.textContent =
-      "Read-only mode active. Connect a BSC Testnet wallet (Chain ID 97) to mint cUSDC/cWBNB, encrypt orders in browser via Zama SDK, and execute live transactions.";
+      "Read-only mode active. Connect a BSC Testnet wallet (Chain ID 97) to mint cUSDC/cWBNB, grant a 30-day operator approval to the verified AntiphaseVault, and execute live transactions.";
+    return;
+  }
+  if (!state.wiringVerified) {
+    el.textContent = "On-chain contract wiring verification failed or pending — write actions locked.";
     return;
   }
 
   try {
+    const chainId = await readWalletChainId();
+    if (chainId !== BSC_TESTNET_CHAIN_ID) {
+      el.textContent = `Wallet ${shortHex(state.account)} is on Chain ID ${chainId ?? "?"} — switch to BSC Testnet (97) before signing.`;
+      return;
+    }
+
     const [opUsdc, opWbnb, hUsdc, hWbnb] = await Promise.all([
       state.publicClient.readContract({
         address: state.deploy.cUSDC,
@@ -244,43 +376,108 @@ async function refreshWalletReadiness() {
 
     const usdcInit = !isZeroHandle(hUsdc);
     const wbnbInit = !isZeroHandle(hWbnb);
-    el.innerHTML = `Wallet <span class="mono">${shortHex(state.account)}</span> &middot; cUSDC: <strong class="${usdcInit ? "text-sell" : "text-buy"}">${usdcInit ? "Initialized" : "Mint Step 1"}</strong> &middot; cWBNB: <strong class="${wbnbInit ? "text-sell" : "text-buy"}">${wbnbInit ? "Initialized" : "Mint Step 2"}</strong> &middot; Operator: <strong class="${opUsdc && opWbnb ? "text-sell" : "text-buy"}">${opUsdc && opWbnb ? "Authorized" : "Approve Step 3"}</strong>`;
+    el.textContent = "";
+    el.append(
+      document.createTextNode("Wallet "),
+      Object.assign(document.createElement("span"), { className: "mono", textContent: shortHex(state.account) }),
+      document.createTextNode(" · cUSDC: "),
+      Object.assign(document.createElement("strong"), {
+        className: usdcInit ? "text-sell" : "text-buy",
+        textContent: usdcInit ? "Initialized" : "Mint Step 1",
+      }),
+      document.createTextNode(" · cWBNB: "),
+      Object.assign(document.createElement("strong"), {
+        className: wbnbInit ? "text-sell" : "text-buy",
+        textContent: wbnbInit ? "Initialized" : "Mint Step 2",
+      }),
+      document.createTextNode(" · Vault Operator ("),
+      Object.assign(document.createElement("span"), { className: "mono", textContent: shortHex(state.deploy.vault, 6, 4) }),
+      document.createTextNode("): "),
+      Object.assign(document.createElement("strong"), {
+        className: opUsdc && opWbnb ? "text-sell" : "text-buy",
+        textContent: opUsdc && opWbnb ? "Authorized" : "Approve Step 3",
+      })
+    );
   } catch (err) {
-    el.textContent = `Connected ${shortHex(state.account)} (RPC sync pending: ${err.message?.slice(0, 60)})`;
+    el.textContent = `Connected ${shortHex(state.account)} (RPC sync pending: ${(err?.message || "").slice(0, 60)})`;
   }
 }
 
-// ERC-7984 moves 0 instead of reverting when the balance is too small, so read the balance before an order is sent.
-async function requireBalance(side, needE6) {
-  const token = side === "buy" ? state.deploy.cUSDC : state.deploy.cWBNB;
-  const symbol = side === "buy" ? "cUSDC" : "cWBNB";
-  const mintStep = side === "buy" ? "1. MINT 2,000 cUSDC" : "2. MINT 5 cWBNB";
-  const handle = await state.publicClient.readContract({
-    address: token,
-    abi: WRAPPER_ABI,
-    functionName: "confidentialBalanceOf",
-    args: [state.account],
-  });
-  let balance = 0n;
-  if (!isZeroHandle(handle)) {
-    setBanner("Checking your encrypted balance. Your wallet may ask for one signature (no gas)…");
-    const sdk = getZamaSdk();
-    await sdk.permits.grantPermit([state.deploy.cUSDC, state.deploy.cWBNB, state.deploy.vault]);
-    const vals = await sdk.decryption.decryptValues([{ encryptedValue: handle, contractAddress: token }]);
-    balance = BigInt(vals[handle] ?? 0n);
+/**
+ * SIDE-INDEPENDENT balance preflight (closes Web H1):
+ * Always queries BOTH operator flags and BOTH ERC-7984 balance handles in one uniform batch,
+ * and always decrypts ALL initialized token handles together regardless of BUY / SELL / DECOY!
+ * Side-specific sufficiency comparison happens strictly inside local browser memory afterwards.
+ */
+async function checkOperatorsAndUniformBalances(snap) {
+  const [opUsdc, opWbnb, hUsdc, hWbnb] = await Promise.all([
+    state.publicClient.readContract({
+      address: state.deploy.cUSDC,
+      abi: WRAPPER_ABI,
+      functionName: "isOperator",
+      args: [snap.account, state.deploy.vault],
+    }),
+    state.publicClient.readContract({
+      address: state.deploy.cWBNB,
+      abi: WRAPPER_ABI,
+      functionName: "isOperator",
+      args: [snap.account, state.deploy.vault],
+    }),
+    state.publicClient.readContract({
+      address: state.deploy.cUSDC,
+      abi: WRAPPER_ABI,
+      functionName: "confidentialBalanceOf",
+      args: [snap.account],
+    }),
+    state.publicClient.readContract({
+      address: state.deploy.cWBNB,
+      abi: WRAPPER_ABI,
+      functionName: "confidentialBalanceOf",
+      args: [snap.account],
+    }),
+  ]);
+
+  if (!opUsdc || !opWbnb) {
+    throw new Error("Please click '3. APPROVE 30D OP' first so AntiphaseVault can escrow cUSDC & cWBNB.");
   }
-  if (balance < needE6) {
+
+  const decryptItems = [];
+  if (!isZeroHandle(hUsdc)) decryptItems.push({ encryptedValue: hUsdc, contractAddress: state.deploy.cUSDC });
+  if (!isZeroHandle(hWbnb)) decryptItems.push({ encryptedValue: hWbnb, contractAddress: state.deploy.cWBNB });
+
+  let balUsdc = 0n;
+  let balWbnb = 0n;
+  if (decryptItems.length > 0) {
+    setBanner("Running side-independent balance preflight (both tokens decrypted uniformly; no gas)…");
+    const sdk = getZamaSdk();
+    // Narrow permit strictly to the two token contracts needed for balance preflight
+    await sdk.permits.grantPermit([state.deploy.cUSDC, state.deploy.cWBNB]);
+    const vals = await sdk.decryption.decryptValues(decryptItems);
+    if (!isZeroHandle(hUsdc) && vals[hUsdc] !== undefined) balUsdc = BigInt(vals[hUsdc]);
+    if (!isZeroHandle(hWbnb) && vals[hWbnb] !== undefined) balWbnb = BigInt(vals[hWbnb]);
+  }
+
+  // Local-only comparison after uniform network traffic completes
+  if (snap.totalBuyNeed > 0n && balUsdc < snap.totalBuyNeed) {
     throw new Error(
-      `Not enough ${symbol}: this order needs ${fmtE6(needE6, 6)}, your balance is ${fmtE6(balance, 6)}. Lower the amount or click "${mintStep}".`
+      `Not enough cUSDC: order needs ${fmtE6(snap.totalBuyNeed, 6)}, balance is ${fmtE6(balUsdc, 6)}. Lower amount or click "1. MINT 2,000 cUSDC".`
+    );
+  }
+  if (snap.totalSellNeed > 0n && balWbnb < snap.totalSellNeed) {
+    throw new Error(
+      `Not enough cWBNB: order needs ${fmtE6(snap.totalSellNeed, 6)}, balance is ${fmtE6(balWbnb, 6)}. Lower amount or click "2. MINT 5 cWBNB".`
     );
   }
 }
 
-async function sendTx(label, writeParams) {
+async function sendTx(label, writeParams, expectedAccount = null) {
   await ensureBscTestnet();
+  if (expectedAccount && (!state.account || state.account.toLowerCase() !== expectedAccount.toLowerCase())) {
+    throw new Error("Active wallet changed during preparation; action aborted for safety.");
+  }
   setBanner(`${label}: awaiting wallet signature…`);
   const hash = await state.walletClient.writeContract(writeParams);
-  setBanner(`${label}: submitted ${txLink(hash)}, waiting for BSC Testnet confirmation…`);
+  setBanner([`${label}: submitted `, { tx: hash }, ", waiting for BSC Testnet confirmation…"]);
   const receipt = await state.publicClient.waitForTransactionReceipt({ hash, confirmations: 1 });
   if (receipt.status !== "success") {
     throw new Error(`Transaction reverted on-chain (${hash})`);
@@ -289,108 +486,134 @@ async function sendTx(label, writeParams) {
 }
 
 async function handleFaucetUsdc() {
-  if (state.busy || !state.account || !state.deploy) return;
-  state.busy = true;
+  if (!canWriteOnChain()) return;
+  const acct = state.account;
+  setBusy(true);
   try {
     const amt = 2_000_000_000n;
-    await sendTx("Step 1a (Mint 2,000 USDCMock)", {
-      address: state.deploy.usdcMock,
-      abi: ERC20_ABI,
-      functionName: "mint",
-      args: [state.account, amt],
-    });
+    await sendTx(
+      "Step 1a (Mint 2,000 USDCMock)",
+      { address: state.deploy.usdcMock, abi: ERC20_ABI, functionName: "mint", args: [acct, amt] },
+      acct
+    );
     const currentAllow = await state.publicClient.readContract({
       address: state.deploy.usdcMock,
       abi: ERC20_ABI,
       functionName: "allowance",
-      args: [state.account, state.deploy.cUSDC],
+      args: [acct, state.deploy.cUSDC],
     });
     if (currentAllow < amt) {
-      await sendTx("Step 1b (Approve cUSDCMock wrapper)", {
-        address: state.deploy.usdcMock,
-        abi: ERC20_ABI,
-        functionName: "approve",
-        args: [state.deploy.cUSDC, MAX_UINT256],
-      });
+      // Exact amount-limited approval (closes Web M8)
+      await sendTx(
+        "Step 1b (Approve 2,000 USDCMock to cUSDC wrapper)",
+        { address: state.deploy.usdcMock, abi: ERC20_ABI, functionName: "approve", args: [state.deploy.cUSDC, amt] },
+        acct
+      );
     }
-    const rec = await sendTx("Step 1c (Wrap 2,000 USDCMock → cUSDC)", {
-      address: state.deploy.cUSDC,
-      abi: WRAPPER_ABI,
-      functionName: "wrap",
-      args: [state.account, amt],
-    });
-    setBanner(`Minted & wrapped 2,000 cUSDC into your encrypted ERC-7984 balance (${txLink(rec.transactionHash)}).`, "ok");
+    const rec = await sendTx(
+      "Step 1c (Wrap 2,000 USDCMock → cUSDC)",
+      { address: state.deploy.cUSDC, abi: WRAPPER_ABI, functionName: "wrap", args: [acct, amt] },
+      acct
+    );
+    setBanner(["Minted & wrapped 2,000 cUSDC into your encrypted ERC-7984 balance (", { tx: rec.transactionHash }, ")."], "ok");
     await refreshWalletReadiness();
   } catch (err) {
-    setBanner(`cUSDC Faucet failed: ${err.shortMessage || err.message}`, "err");
+    setBanner(`cUSDC Faucet failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err");
   } finally {
-    state.busy = false;
+    setBusy(false);
   }
 }
 
 async function handleFaucetWbnb() {
-  if (state.busy || !state.account || !state.deploy) return;
-  state.busy = true;
+  if (!canWriteOnChain()) return;
+  const acct = state.account;
+  setBusy(true);
   try {
     const amt = parseEther("5");
-    await sendTx("Step 2a (Mint 5 WBNBMock)", {
-      address: state.deploy.wbnbMock,
-      abi: ERC20_ABI,
-      functionName: "mint",
-      args: [state.account, amt],
-    });
+    await sendTx(
+      "Step 2a (Mint 5 WBNBMock)",
+      { address: state.deploy.wbnbMock, abi: ERC20_ABI, functionName: "mint", args: [acct, amt] },
+      acct
+    );
     const currentAllow = await state.publicClient.readContract({
       address: state.deploy.wbnbMock,
       abi: ERC20_ABI,
       functionName: "allowance",
-      args: [state.account, state.deploy.cWBNB],
+      args: [acct, state.deploy.cWBNB],
     });
     if (currentAllow < amt) {
-      await sendTx("Step 2b (Approve cWBNB wrapper)", {
-        address: state.deploy.wbnbMock,
-        abi: ERC20_ABI,
-        functionName: "approve",
-        args: [state.deploy.cWBNB, MAX_UINT256],
-      });
+      await sendTx(
+        "Step 2b (Approve 5 WBNBMock to cWBNB wrapper)",
+        { address: state.deploy.wbnbMock, abi: ERC20_ABI, functionName: "approve", args: [state.deploy.cWBNB, amt] },
+        acct
+      );
     }
-    const rec = await sendTx("Step 2c (Wrap 5 WBNBMock → cWBNB)", {
-      address: state.deploy.cWBNB,
-      abi: WRAPPER_ABI,
-      functionName: "wrap",
-      args: [state.account, amt],
-    });
-    setBanner(`Minted & wrapped 5.00 cWBNB into your encrypted ERC-7984 balance (${txLink(rec.transactionHash)}).`, "ok");
+    const rec = await sendTx(
+      "Step 2c (Wrap 5 WBNBMock → cWBNB)",
+      { address: state.deploy.cWBNB, abi: WRAPPER_ABI, functionName: "wrap", args: [acct, amt] },
+      acct
+    );
+    setBanner(["Minted & wrapped 5.00 cWBNB into your encrypted ERC-7984 balance (", { tx: rec.transactionHash }, ")."], "ok");
     await refreshWalletReadiness();
   } catch (err) {
-    setBanner(`cWBNB Faucet failed: ${err.shortMessage || err.message}`, "err");
+    setBanner(`cWBNB Faucet failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err");
   } finally {
-    state.busy = false;
+    setBusy(false);
   }
 }
 
 async function handleApproveOperators() {
-  if (state.busy || !state.account || !state.deploy) return;
-  state.busy = true;
+  if (!canWriteOnChain()) return;
+  const acct = state.account;
+  setBusy(true);
   try {
-    await sendTx("Step 3a (Authorize Vault on cUSDC)", {
-      address: state.deploy.cUSDC,
-      abi: WRAPPER_ABI,
-      functionName: "setOperator",
-      args: [state.deploy.vault, MAX_UINT48],
-    });
-    const rec = await sendTx("Step 3b (Authorize Vault on cWBNB)", {
-      address: state.deploy.cWBNB,
-      abi: WRAPPER_ABI,
-      functionName: "setOperator",
-      args: [state.deploy.vault, MAX_UINT48],
-    });
-    setBanner(`AntiphaseVault authorized as ERC-7984 operator on both cUSDC & cWBNB (${txLink(rec.transactionHash)}).`, "ok");
+    // Bounded 30-day operator expiry instead of MAX_UINT48 (closes Web M8)
+    const expiry = chainNowSec() + THIRTY_DAYS_SEC;
+    await sendTx(
+      `Step 3a (Authorize Vault ${shortHex(state.deploy.vault, 6, 4)} on cUSDC for 30d)`,
+      { address: state.deploy.cUSDC, abi: WRAPPER_ABI, functionName: "setOperator", args: [state.deploy.vault, expiry] },
+      acct
+    );
+    const rec = await sendTx(
+      `Step 3b (Authorize Vault ${shortHex(state.deploy.vault, 6, 4)} on cWBNB for 30d)`,
+      { address: state.deploy.cWBNB, abi: WRAPPER_ABI, functionName: "setOperator", args: [state.deploy.vault, expiry] },
+      acct
+    );
+    setBanner(["AntiphaseVault authorized for 30 days on both cUSDC & cWBNB (", { tx: rec.transactionHash }, ")."], "ok");
     await refreshWalletReadiness();
   } catch (err) {
-    setBanner(`Operator authorization failed: ${err.shortMessage || err.message}`, "err");
+    setBanner(`Operator authorization failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err");
   } finally {
-    state.busy = false;
+    setBusy(false);
   }
+}
+
+async function handleRevokeOperators() {
+  if (!canWriteOnChain()) return;
+  const acct = state.account;
+  setBusy(true);
+  try {
+    await sendTx(
+      "Revoking Vault operator on cUSDC",
+      { address: state.deploy.cUSDC, abi: WRAPPER_ABI, functionName: "setOperator", args: [state.deploy.vault, 0] },
+      acct
+    );
+    const rec = await sendTx(
+      "Revoking Vault operator on cWBNB",
+      { address: state.deploy.cWBNB, abi: WRAPPER_ABI, functionName: "setOperator", args: [state.deploy.vault, 0] },
+      acct
+    );
+    setBanner(["Vault operator authority revoked on both cUSDC & cWBNB (", { tx: rec.transactionHash }, ")."], "ok");
+    await refreshWalletReadiness();
+  } catch (err) {
+    setBanner(`Revoke failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err");
+  } finally {
+    setBusy(false);
+  }
+}
+
+function isCurrentEpochWindowElapsed() {
+  return state.currentEpochId > 0 && state.currentEpochClosesAt > 0 && chainNowSec() >= state.currentEpochClosesAt;
 }
 
 function updateComposerUI() {
@@ -401,50 +624,91 @@ function updateComposerUI() {
   const twapWrap = $("twap-slices-wrap");
   const twapHint = $("twap-total-hint");
   const quickPills = $("quick-amounts");
-  const slicesVal = Math.max(2, Math.min(16, Math.floor(Number($("input-slices")?.value) || 4)));
-  const priceUsd = state.priceE6 / 1e6;
+  const slicesVal = Math.max(2, Math.min(16, Math.floor(Number($("input-slices")?.value || 4))));
+  const priceE6 = state.priceE6;
 
-  twapWrap.classList.toggle("hidden", state.mode !== "twap");
-  if (quickPills) quickPills.classList.toggle("hidden", state.side === "decoy");
+  twapWrap?.classList.toggle("hidden", state.mode !== "twap");
+  quickPills?.classList.toggle("hidden", state.side === "decoy");
 
-  if (state.side === "buy") {
-    lbl.textContent = state.mode === "twap" ? "BUY SLICE PER EPOCH (cUSDC)" : "BUY SLICE AMOUNT (cUSDC)";
-    unit.textContent = "cUSDC";
-    amtInput.disabled = false;
-    const usd = Math.max(0, Number(amtInput.value || 0));
-    const estWbnb = priceUsd > 0 ? usd / priceUsd : 0;
-    estEl.textContent = `Est. midpoint fill: ~${estWbnb.toFixed(6)} cWBNB @ $${priceUsd.toFixed(2)}/BNB`;
-    twapHint.textContent = `Upfront encrypted escrow: ${(usd * slicesVal).toFixed(2)} cUSDC (${slicesVal} epochs)`;
-  } else if (state.side === "sell") {
-    lbl.textContent = state.mode === "twap" ? "SELL SLICE PER EPOCH (cWBNB)" : "SELL SLICE AMOUNT (cWBNB)";
-    unit.textContent = "cWBNB";
-    amtInput.disabled = false;
-    const bnb = Math.max(0, Number(amtInput.value || 0));
-    const estUsd = bnb * priceUsd;
-    estEl.textContent = `Est. midpoint fill: ~$${estUsd.toFixed(2)} cUSDC @ $${priceUsd.toFixed(2)}/BNB`;
-    twapHint.textContent = `Upfront encrypted escrow: ${(bnb * slicesVal).toFixed(4)} cWBNB (${slicesVal} epochs)`;
-  } else {
-    lbl.textContent = "DECOY COVER TRAFFIC AMOUNT";
-    unit.textContent = "ENC(0, 0)";
-    amtInput.value = "0";
-    amtInput.disabled = true;
-    estEl.textContent = "Encrypts (0 cUSDC, 0 cWBNB): identical BscScan footprint to BUY/SELL";
-    twapHint.textContent = `Cover-traffic TWAP across ${slicesVal} epochs (0 tokens spent)`;
+  let parsed = 0n;
+  let parseErr = null;
+  if (state.side !== "decoy") {
+    try {
+      parsed = parseUnits6(amtInput?.value || "0");
+    } catch (e) {
+      parseErr = e.message;
+    }
   }
 
-  const quorumHint = $("quorum-hint");
-  if (quorumHint) {
-    const subs = state.currentEpochSubs;
-    const k = state.currentEpochMinQuorum;
-    quorumHint.textContent = `Epoch #${state.currentEpochId} has ${subs} submission${subs === 1 ? "" : "s"}. It settles only with ${k} or more active wallets (decoys don't count). Otherwise everyone gets a full refund.`;
+  if (state.side === "buy") {
+    if (lbl) lbl.textContent = state.mode === "twap" ? "BUY SLICE PER EPOCH (cUSDC)" : "BUY SLICE AMOUNT (cUSDC)";
+    if (unit) unit.textContent = "cUSDC";
+    if (amtInput) amtInput.disabled = state.busy;
+    if (parseErr) {
+      if (estEl) estEl.textContent = parseErr;
+    } else if (priceE6 > 0n) {
+      const estWbnbE6 = (parsed * 1_000_000n) / priceE6;
+      const belowMin = parsed > 0n && parsed < state.minActiveBuyUsdc;
+      if (estEl) {
+        estEl.textContent = belowMin
+          ? `Est. ~${fmtE6(estWbnbE6, 6)} cWBNB · Note: below $${fmtE6(state.minActiveBuyUsdc, 0)} active quorum floor`
+          : `Est. midpoint fill: ~${fmtE6(estWbnbE6, 6)} cWBNB @ $${fmtE6(priceE6, 2)}/BNB`;
+      }
+    } else if (estEl) {
+      estEl.textContent = "Live Chainlink price unavailable";
+    }
+    if (twapHint) {
+      const total = parsed * BigInt(slicesVal);
+      twapHint.textContent =
+        total > MAX_UINT64
+          ? "Total exceeds uint64 confidential limit"
+          : `Upfront encrypted escrow: ${fmtE6(total, 2)} cUSDC (${slicesVal} epochs)`;
+    }
+  } else if (state.side === "sell") {
+    if (lbl) lbl.textContent = state.mode === "twap" ? "SELL SLICE PER EPOCH (cWBNB)" : "SELL SLICE AMOUNT (cWBNB)";
+    if (unit) unit.textContent = "cWBNB";
+    if (amtInput) amtInput.disabled = state.busy;
+    if (parseErr) {
+      if (estEl) estEl.textContent = parseErr;
+    } else if (priceE6 > 0n) {
+      const estUsdcE6 = (parsed * priceE6) / 1_000_000n;
+      const belowMin = parsed > 0n && parsed < state.minActiveSellWbnb;
+      if (estEl) {
+        estEl.textContent = belowMin
+          ? `Est. ~$${fmtE6(estUsdcE6, 2)} cUSDC · Note: below ${fmtE6(state.minActiveSellWbnb, 3)} cWBNB active quorum floor`
+          : `Est. midpoint fill: ~$${fmtE6(estUsdcE6, 2)} cUSDC @ $${fmtE6(priceE6, 2)}/BNB`;
+      }
+    } else if (estEl) {
+      estEl.textContent = "Live Chainlink price unavailable";
+    }
+    if (twapHint) {
+      const total = parsed * BigInt(slicesVal);
+      twapHint.textContent =
+        total > MAX_UINT64
+          ? "Total exceeds uint64 confidential limit"
+          : `Upfront encrypted escrow: ${fmtE6(total, 4)} cWBNB (${slicesVal} epochs)`;
+    }
+  } else {
+    if (lbl) lbl.textContent = "DECOY COVER TRAFFIC AMOUNT";
+    if (unit) unit.textContent = "ENC(0, 0)";
+    if (amtInput) {
+      amtInput.value = "0";
+      amtInput.disabled = true;
+    }
+    if (estEl) estEl.textContent = "Encrypts (0 cUSDC, 0 cWBNB): identical BscScan & RPC footprint to BUY/SELL";
+    if (twapHint) twapHint.textContent = `Cover-traffic TWAP across ${slicesVal} epochs (0 tokens spent)`;
   }
 
   const btn = $("btn-submit-intent");
   if (btn) {
-    btn.textContent =
-      state.mode === "twap"
-        ? `ENCRYPT & CREATE ${slicesVal}-EPOCH TWAP`
-        : `ENCRYPT & SUBMIT TO EPOCH #${state.currentEpochId}`;
+    if (state.mode === "single" && isCurrentEpochWindowElapsed()) {
+      btn.textContent = `CLOSE ELAPSED EPOCH #${state.currentEpochId} & OPEN #${state.currentEpochId + 1}`;
+    } else {
+      btn.textContent =
+        state.mode === "twap"
+          ? `ENCRYPT & CREATE ${slicesVal}-EPOCH TWAP`
+          : `ENCRYPT & SUBMIT TO EPOCH #${state.currentEpochId || "—"}`;
+    }
   }
 }
 
@@ -457,10 +721,14 @@ function updateSideChannelLens(side) {
   const outFill = $("lens-out-fill");
   if (!tag || !inUsdc || !inWbnb || !outFill) return;
 
+  const ep1Price = state.proof?.oracleSnapshot?.priceE6
+    ? fmtE6(BigInt(state.proof.oracleSnapshot.priceE6), 6)
+    : "463.427827";
+
   if (side === "buy") {
     tag.className = "text-buy";
     tag.textContent = "BUY ORDER (+1 QUORUM)";
-    inUsdc.textContent = "463.427827 cUSDC";
+    inUsdc.textContent = `${ep1Price} cUSDC`;
     inUsdc.className = "text-buy";
     inWbnb.textContent = "0.000000 cWBNB";
     inWbnb.className = "";
@@ -475,133 +743,179 @@ function updateSideChannelLens(side) {
     inWbnb.textContent = "1.000000 cWBNB";
     inWbnb.className = "text-sell";
     if (qDelta) qDelta.textContent = "+1 distinct active";
-    outFill.textContent = "463.427827 cUSDC";
+    outFill.textContent = `${ep1Price} cUSDC`;
     outFill.className = "text-buy";
   } else {
     tag.className = "text-danger";
-    tag.textContent = "DECOY (+0 SYBIL-PROOF)";
+    tag.textContent = "DECOY (+0 BELOW FLOOR)";
     inUsdc.textContent = "0.000000 cUSDC";
     inUsdc.className = "";
     inWbnb.textContent = "0.000000 cWBNB";
     inWbnb.className = "";
-    if (qDelta) qDelta.textContent = "+0 (Sybil-proof)";
+    if (qDelta) qDelta.textContent = "+0 (below min notional)";
     outFill.textContent = "0 (unchanged)";
     outFill.className = "text-dim";
   }
 }
 
 async function handleSubmitIntent() {
-  if (state.busy || !state.account || !state.deploy) return;
-  state.busy = true;
+  if (!canWriteOnChain()) return;
+
+  // Smart H-1 UX: if current single-slice epoch window elapsed, rotate cleanly instead of reverting!
+  if (state.mode === "single" && isCurrentEpochWindowElapsed()) {
+    await handleCloseEpoch(state.currentEpochId);
+    return;
+  }
+
+  // Snapshot ALL composer inputs & identity at click time (closes Web M1)
+  const snap = {
+    account: state.account,
+    mode: state.mode,
+    side: state.side,
+    rawAmountStr: String($("input-amount")?.value ?? "0"),
+    rawSlicesStr: String($("input-slices")?.value ?? "4"),
+    epochId: state.currentEpochId,
+    closesAt: state.currentEpochClosesAt,
+  };
+
+  setBusy(true);
   try {
-    const rawNum = state.side === "decoy" ? 0 : Math.max(0, Number($("input-amount").value || 0));
-    if (state.side !== "decoy" && rawNum <= 0) {
-      throw new Error("Enter a positive amount or select DECOY (0, 0).");
+    if (snap.epochId <= 0) throw new Error("Epoch state not loaded yet.");
+    if (snap.mode === "single" && chainNowSec() >= snap.closesAt) {
+      throw new Error(`Epoch #${snap.epochId} submission window elapsed; close it first to open #${snap.epochId + 1}.`);
     }
 
-    const [opUsdc, opWbnb] = await Promise.all([
-      state.publicClient.readContract({
-        address: state.deploy.cUSDC,
-        abi: WRAPPER_ABI,
-        functionName: "isOperator",
-        args: [state.account, state.deploy.vault],
-      }),
-      state.publicClient.readContract({
-        address: state.deploy.cWBNB,
-        abi: WRAPPER_ABI,
-        functionName: "isOperator",
-        args: [state.account, state.deploy.vault],
-      }),
-    ]);
-    if (!opUsdc || !opWbnb) {
-      throw new Error("Please click '3. Approve Operator' first so AntiphaseVault can escrow cUSDC & cWBNB.");
+    let scaled = 0n;
+    if (snap.side !== "decoy") {
+      scaled = parseUnits6(snap.rawAmountStr);
+      if (scaled <= 0n) throw new Error("Enter a positive amount (>= 0.000001) or select DECOY (0, 0).");
     }
 
-    const scaled = BigInt(Math.round(rawNum * 1e6));
-    const buyUsdc = state.side === "buy" ? scaled : 0n;
-    const sellWbnb = state.side === "sell" ? scaled : 0n;
-    const slices = state.mode === "twap" ? Math.max(2, Math.min(16, Math.floor(Number($("input-slices").value) || 4))) : 1;
-    if (state.side !== "decoy") await requireBalance(state.side, scaled * BigInt(slices));
+    let slices = 1;
+    if (snap.mode === "twap") {
+      const parsedSlices = Number(parsePositiveIntString(snap.rawSlicesStr, "TWAP slices"));
+      if (parsedSlices < 2 || parsedSlices > 16) throw new Error("TWAP slices must be an integer between 2 and 16.");
+      slices = parsedSlices;
+    }
+
+    const totalScaled = scaled * BigInt(slices);
+    if (totalScaled > MAX_UINT64) {
+      throw new Error("Total escrowed amount (slice × epochs) exceeds uint64 confidential limit.");
+    }
+
+    snap.buySlice = snap.side === "buy" ? scaled : 0n;
+    snap.sellSlice = snap.side === "sell" ? scaled : 0n;
+    snap.totalBuyNeed = snap.buySlice * BigInt(slices);
+    snap.totalSellNeed = snap.sellSlice * BigInt(slices);
+
+    // Uniform side-independent operator + balance preflight (closes Web H1)
+    await checkOperatorsAndUniformBalances(snap);
+
+    if (!state.account || state.account.toLowerCase() !== snap.account.toLowerCase()) {
+      throw new Error("Wallet changed during preflight; submission cancelled.");
+    }
 
     setBanner("Generating FHE ciphertexts & ZKPoK in browser via Zama SDK…");
     const sdk = getZamaSdk();
     const { encryptedValues, inputProof } = await sdk.encrypt({
       values: [
-        { value: buyUsdc, type: "euint64" },
-        { value: sellWbnb, type: "euint64" },
+        { value: snap.buySlice, type: "euint64" },
+        { value: snap.sellSlice, type: "euint64" },
       ],
       contractAddress: state.deploy.vault,
-      userAddress: state.account,
+      userAddress: snap.account,
     });
 
-    if (state.mode === "single") {
-      const epId = BigInt(state.currentEpochId);
-      const rec = await sendTx(`Submitting encrypted ${state.side.toUpperCase()} slice to Epoch #${state.currentEpochId}`, {
-        address: state.deploy.vault,
-        abi: VAULT_ABI,
-        functionName: "submitIntent",
-        args: [epId, encryptedValues[0], encryptedValues[1], inputProof],
-      });
+    if (snap.mode === "single") {
+      const rec = await sendTx(
+        `Submitting encrypted ${snap.side.toUpperCase()} slice to Epoch #${snap.epochId}`,
+        {
+          address: state.deploy.vault,
+          abi: VAULT_ABI,
+          functionName: "submitIntent",
+          args: [BigInt(snap.epochId), encryptedValues[0], encryptedValues[1], inputProof],
+        },
+        snap.account
+      );
       setBanner(
-        `Encrypted intent confirmed in Epoch #${state.currentEpochId} (${txLink(rec.transactionHash)}) · gasUsed: <span class="mono">${rec.gasUsed}</span> · logs: <span class="mono">${rec.logs.length}</span>.`,
+        [
+          `Included in Epoch #${snap.epochId} (`,
+          { tx: rec.transactionHash },
+          ") · gasUsed: ",
+          { mono: String(rec.gasUsed) },
+          " · logs: ",
+          { mono: String(rec.logs.length) },
+          ". Verify credited position in Audit tab.",
+        ],
         "ok"
       );
     } else {
-      const rec = await sendTx(`Creating ${slices}-epoch encrypted TWAP schedule`, {
-        address: state.deploy.vault,
-        abi: VAULT_ABI,
-        functionName: "createSchedule",
-        args: [encryptedValues[0], encryptedValues[1], inputProof, slices, BigInt(state.currentEpochId)],
-      });
-      setBanner(`Encrypted ${slices}-epoch TWAP schedule created on-chain (${txLink(rec.transactionHash)}).`, "ok");
+      // Schedule starts on current epoch if open, or next epoch if current window already elapsed
+      const startEpoch = chainNowSec() >= snap.closesAt ? snap.epochId + 1 : snap.epochId;
+      const rec = await sendTx(
+        `Creating ${slices}-epoch encrypted TWAP schedule (from Ep #${startEpoch})`,
+        {
+          address: state.deploy.vault,
+          abi: VAULT_ABI,
+          functionName: "createSchedule",
+          args: [encryptedValues[0], encryptedValues[1], inputProof, slices, BigInt(startEpoch)],
+        },
+        snap.account
+      );
+      setBanner(
+        [`Encrypted ${slices}-epoch TWAP schedule created starting Epoch #${startEpoch} (`, { tx: rec.transactionHash }, ")."],
+        "ok"
+      );
     }
 
     await refreshChainState();
     await loadInspectedEpoch(state.inspectedEpochId);
     await loadSchedules();
   } catch (err) {
-    setBanner(`Submission failed: ${err.shortMessage || err.message}`, "err");
+    setBanner(`Submission failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err");
   } finally {
-    state.busy = false;
+    setBusy(false);
   }
 }
 
-async function handleCloseEpoch() {
-  if (state.busy || !state.account || !state.deploy) return;
-  state.busy = true;
+async function handleCloseEpoch(explicitEpochId = null) {
+  if (!canWriteOnChain()) return;
+  const targetId = explicitEpochId ?? state.inspectedEpoch?.epochId;
+  if (!targetId) return;
+  const acct = state.account;
+  setBusy(true);
   try {
-    const epId = BigInt(state.inspectedEpochId);
-    const rec = await sendTx(`Closing Epoch #${state.inspectedEpochId} (homomorphic CoW netting)`, {
-      address: state.deploy.vault,
-      abi: VAULT_ABI,
-      functionName: "closeEpoch",
-      args: [epId],
-    });
+    const rec = await sendTx(
+      `Closing Epoch #${targetId} (homomorphic CoW netting)`,
+      { address: state.deploy.vault, abi: VAULT_ABI, functionName: "closeEpoch", args: [BigInt(targetId)] },
+      acct
+    );
     await refreshChainState();
-    await loadInspectedEpoch(state.inspectedEpochId);
+    await loadInspectedEpoch(targetId);
     setBanner(
       state.inspectedEpoch?.status === 3
-        ? `Epoch #${state.inspectedEpochId} closed below quorum (${txLink(rec.transactionHash)}). Skip step 2 and claim your full refund.`
-        : `Epoch #${state.inspectedEpochId} closed for Zama KMS public decryption (${txLink(rec.transactionHash)}). Next epoch auto-opened.`,
+        ? [`Epoch #${targetId} closed below quorum (`, { tx: rec.transactionHash }, "). Skip step 2 and claim your full refund."]
+        : [`Epoch #${targetId} closed for Zama KMS public decryption (`, { tx: rec.transactionHash }, "). Next epoch auto-opened."],
       "ok"
     );
   } catch (err) {
-    setBanner(`closeEpoch failed: ${err.shortMessage || err.message}`, "err");
+    setBanner(`closeEpoch failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err");
   } finally {
-    state.busy = false;
+    setBusy(false);
   }
 }
 
 async function handleFinalizeEpoch() {
-  if (state.busy || !state.account || !state.deploy) return;
-  state.busy = true;
+  if (!canWriteOnChain() || !state.inspectedEpoch) return;
+  const targetId = state.inspectedEpoch.epochId;
+  const acct = state.account;
+  setBusy(true);
   try {
-    const epId = BigInt(state.inspectedEpochId);
     const handles = await state.publicClient.readContract({
       address: state.deploy.vault,
       abi: VAULT_ABI,
       functionName: "getEpochDecryptHandles",
-      args: [epId],
+      args: [BigInt(targetId)],
     });
 
     setBanner("Requesting threshold public decryption proof from Zama Testnet KMS relayer…");
@@ -614,93 +928,159 @@ async function handleFinalizeEpoch() {
       `Zama KMS proof received in ${(ms / 1000).toFixed(1)}s (quorum=${clearValues[handles[0]]}, netWbnb=${clearValues[handles[1]]}, netUsdc=${clearValues[handles[2]]}). Submitting finalizeEpoch…`
     );
 
-    const rec = await sendTx(`Finalizing Epoch #${state.inspectedEpochId} with KMS proof`, {
-      address: state.deploy.vault,
-      abi: VAULT_ABI,
-      functionName: "finalizeEpoch",
-      args: [epId, abiEncodedClearValues, decryptionProof],
-    });
+    const rec = await sendTx(
+      `Finalizing Epoch #${targetId} with KMS proof`,
+      {
+        address: state.deploy.vault,
+        abi: VAULT_ABI,
+        functionName: "finalizeEpoch",
+        args: [BigInt(targetId), abiEncodedClearValues, decryptionProof],
+      },
+      acct
+    );
     await refreshChainState();
-    await loadInspectedEpoch(state.inspectedEpochId);
+    await loadInspectedEpoch(targetId);
     setBanner(
       state.inspectedEpoch?.status === 3
-        ? `Epoch #${state.inspectedEpochId}: KMS proof verified, but fewer than ${state.inspectedEpoch.minQuorum} wallets were active (${txLink(rec.transactionHash)}). Claim your full refund.`
-        : `Epoch #${state.inspectedEpochId} finalized & KMS proof verified on-chain (${txLink(rec.transactionHash)})!`,
+        ? [`Epoch #${targetId}: KMS proof verified, but fewer than ${state.inspectedEpoch.minQuorum} active wallets met the notional floor (`, { tx: rec.transactionHash }, "). Claim your full refund."]
+        : [`Epoch #${targetId} finalized & KMS proof verified on-chain (`, { tx: rec.transactionHash }, ")!"],
       "ok"
     );
   } catch (err) {
-    setBanner(`finalizeEpoch failed: ${err.shortMessage || err.message}`, "err");
+    setBanner(`finalizeEpoch failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err");
   } finally {
-    state.busy = false;
+    setBusy(false);
+  }
+}
+
+async function handleAbortEpoch() {
+  if (!canWriteOnChain() || !state.inspectedEpoch) return;
+  const ep = state.inspectedEpoch;
+  const targetId = ep.epochId;
+  const acct = state.account;
+  setBusy(true);
+  try {
+    const nowSec = chainNowSec();
+    const isKmsTimeout = ep.status === 1 && ep.closedAt > 0 && nowSec >= ep.closedAt + DECRYPT_TIMEOUT_SEC;
+    const isStaleOracle = ep.status === 0 && nowSec >= ep.closesAt && !state.isChainlinkLive;
+
+    if (isKmsTimeout) {
+      const rec = await sendTx(
+        `Aborting stalled Epoch #${targetId} (1h KMS timeout escape hatch)`,
+        { address: state.deploy.vault, abi: VAULT_ABI, functionName: "abortStaleEpoch", args: [BigInt(targetId)] },
+        acct
+      );
+      await refreshChainState();
+      await loadInspectedEpoch(targetId);
+      setBanner([`Epoch #${targetId} aborted via 1h KMS timeout escape hatch (`, { tx: rec.transactionHash }, "). 100% refunds claimable."], "ok");
+    } else if (isStaleOracle) {
+      const rec = await sendTx(
+        `Aborting Epoch #${targetId} on stale Chainlink oracle`,
+        { address: state.deploy.vault, abi: VAULT_ABI, functionName: "abortEpochOnStaleOracle", args: [BigInt(targetId)] },
+        acct
+      );
+      await refreshChainState();
+      await loadInspectedEpoch(targetId);
+      setBanner([`Epoch #${targetId} aborted cleanly on stale oracle (`, { tx: rec.transactionHash }, "). Next epoch opened & refunds claimable."], "ok");
+    } else {
+      throw new Error("Epoch is not eligible for 1h KMS timeout abort or stale-oracle abort.");
+    }
+  } catch (err) {
+    setBanner(`Abort failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err");
+  } finally {
+    setBusy(false);
   }
 }
 
 async function handleClaimEpoch() {
-  if (state.busy || !state.account || !state.deploy) return;
-  state.busy = true;
+  if (!canWriteOnChain() || !state.inspectedEpoch) return;
+  const targetId = state.inspectedEpoch.epochId;
+  const acct = state.account;
+  setBusy(true);
   try {
-    const epId = BigInt(state.inspectedEpochId);
-    const rec = await sendTx(`Claiming encrypted fill/refund for Epoch #${state.inspectedEpochId}`, {
-      address: state.deploy.vault,
-      abi: VAULT_ABI,
-      functionName: "claim",
-      args: [epId],
-    });
-    setBanner(`Epoch #${state.inspectedEpochId} claimed (${txLink(rec.transactionHash)}) · gasUsed: <span class="mono">${rec.gasUsed}</span>.`, "ok");
-    await loadInspectedEpoch(state.inspectedEpochId);
+    const rec = await sendTx(
+      `Claiming encrypted fill/refund for Epoch #${targetId}`,
+      { address: state.deploy.vault, abi: VAULT_ABI, functionName: "claim", args: [BigInt(targetId)] },
+      acct
+    );
+    setBanner(
+      [`Epoch #${targetId} claimed (`, { tx: rec.transactionHash }, ") · gasUsed: ", { mono: String(rec.gasUsed) }, "."],
+      "ok"
+    );
+    await loadInspectedEpoch(targetId);
   } catch (err) {
-    setBanner(`Claim failed: ${err.shortMessage || err.message}`, "err");
+    setBanner(`Claim failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err");
   } finally {
-    state.busy = false;
+    setBusy(false);
   }
 }
 
 async function handleLoadReceiptHandles() {
   if (!state.deploy) return;
-  state.lastReceiptHandles = null;
-  const epId = Number($("receipt-epoch-id").value || 1);
-  const trader = ($("receipt-trader-addr").value || state.account || "").trim();
+  clearReceiptOutput("Loading ciphertext handles…");
   const box = $("receipt-output");
-  if (!isAddress(trader)) {
-    box.innerHTML = `<div class="handles-title mono">Position &amp; Receipt Ciphertexts</div><p class="text-danger">Enter a valid 0x trader address (or connect your wallet).</p>`;
-    return;
-  }
-
   try {
+    const epId = parsePositiveIntString($("receipt-epoch-id")?.value, "Epoch ID");
+    const trader = ($("receipt-trader-addr")?.value || state.account || "").trim();
+    if (!isNonZeroAddress(trader)) {
+      throw new Error("Enter a valid non-zero 0x trader address (or connect your wallet).");
+    }
+
     const res = await state.publicClient.readContract({
       address: state.deploy.vault,
       abi: VAULT_ABI,
       functionName: "getPositionHandles",
-      args: [BigInt(epId), trader],
+      args: [epId, trader],
     });
     const [initialized, claimed, hBuy, hSell, hOutUsdc, hOutWbnb] = res;
     state.lastReceiptHandles = { epId, trader, initialized, claimed, hBuy, hSell, hOutUsdc, hOutWbnb };
 
-    box.innerHTML = `
-      <div class="handles-title mono">Epoch #${epId} &middot; ${shortHex(trader)} (${initialized ? (claimed ? "Claimed" : "Pending Claim") : "No Position"})</div>
-      <div class="handle-row"><span>Input buyUsdc handle</span><code>${shortHex(hBuy, 14, 10)}</code></div>
-      <div class="handle-row"><span>Input sellWbnb handle</span><code>${shortHex(hSell, 14, 10)}</code></div>
-      <div class="handle-row"><span>Claimed cUSDC receipt</span><code>${shortHex(hOutUsdc, 14, 10)}</code></div>
-      <div class="handle-row"><span>Claimed cWBNB receipt</span><code>${shortHex(hOutWbnb, 14, 10)}</code></div>
-      <div id="receipt-decrypted-box" class="mt-12"></div>
-    `;
+    box.textContent = "";
+    const title = document.createElement("div");
+    title.className = "h-title";
+    title.textContent = `EPOCH #${epId.toString()} · ${shortHex(trader)} (${initialized ? (claimed ? "CLAIMED — ALL 4 HANDLES GRANTABLE" : "PENDING CLAIM — INPUT HANDLES ONLY") : "NO POSITION"})`;
+    box.appendChild(title);
+
+    const rows = [
+      ["Input buyUsdc handle", shortHex(hBuy, 14, 10)],
+      ["Input sellWbnb handle", shortHex(hSell, 14, 10)],
+      ["Claimed cUSDC receipt", claimed ? shortHex(hOutUsdc, 14, 10) : "Not claimed yet"],
+      ["Claimed cWBNB receipt", claimed ? shortHex(hOutWbnb, 14, 10) : "Not claimed yet"],
+    ];
+    for (const [k, v] of rows) {
+      const row = document.createElement("div");
+      row.className = "handle-row";
+      const sp = document.createElement("span");
+      sp.textContent = k;
+      const cd = document.createElement("code");
+      cd.textContent = v;
+      row.append(sp, cd);
+      box.appendChild(row);
+    }
+
+    const decBox = document.createElement("div");
+    decBox.id = "receipt-decrypted-box";
+    decBox.className = "mt-12";
+    box.appendChild(decBox);
   } catch (err) {
-    box.innerHTML = `<div class="handles-title mono">Error</div><p class="text-danger">${err.message}</p>`;
+    clearReceiptOutput(err?.shortMessage || err?.message || "Could not load handles.");
   }
 }
 
 async function handleUserDecrypt() {
-  if (state.busy || !state.account || !state.deploy) return;
-  // Always re-read: the epoch, the address or the claim may have changed since the last read
-  state.lastReceiptHandles = null;
-  await handleLoadReceiptHandles();
+  if (!canWriteOnChain()) return;
+  if (!state.lastReceiptHandles || !state.lastReceiptHandles.initialized) {
+    await handleLoadReceiptHandles();
+  }
   const h = state.lastReceiptHandles;
   if (!h || !h.initialized) {
     setBanner("No position found for that trader and epoch.", "err");
     return;
   }
 
-  state.busy = true;
+  const reqSeq = ++state.decryptSeq;
+  const reqAccount = state.account;
+  setBusy(true);
   try {
     setBanner("Sign EIP-712 permit in your wallet to decrypt authorized handles via Zama KMS…");
     const sdk = getZamaSdk();
@@ -708,61 +1088,85 @@ async function handleUserDecrypt() {
       { encryptedValue: h.hBuy, contractAddress: state.deploy.vault },
       { encryptedValue: h.hSell, contractAddress: state.deploy.vault },
     ];
-    if (h.claimed && !isZeroHandle(h.hOutUsdc)) {
+    if (h.claimed && !isZeroHandle(h.hOutUsdc) && !isZeroHandle(h.hOutWbnb)) {
       items.push({ encryptedValue: h.hOutUsdc, contractAddress: state.deploy.vault });
       items.push({ encryptedValue: h.hOutWbnb, contractAddress: state.deploy.vault });
     }
     const vals = await sdk.decryption.decryptValues(items);
+
+    // Stale async response protection (closes Web M2)
+    if (reqSeq !== state.decryptSeq || !state.account || state.account.toLowerCase() !== reqAccount.toLowerCase()) {
+      return;
+    }
+
+    for (const item of items) {
+      if (vals[item.encryptedValue] === undefined) {
+        throw new Error("KMS response omitted one or more requested ciphertext handles.");
+      }
+    }
+
     const outEl = $("receipt-decrypted-box");
     if (outEl) {
-      outEl.innerHTML = `
-        <div class="privacy-footprint">
-          <div class="fp-row"><span>Decrypted BUY Input</span><strong class="mono text-buy">${fmtE6(vals[h.hBuy] ?? 0n, 6)} cUSDC</strong></div>
-          <div class="fp-row"><span>Decrypted SELL Input</span><strong class="mono text-sell">${fmtE6(vals[h.hSell] ?? 0n, 6)} cWBNB</strong></div>
-          ${
-            h.claimed
-              ? `<div class="fp-row"><span>Decrypted Claimed cUSDC</span><strong class="mono">${fmtE6(vals[h.hOutUsdc] ?? 0n, 6)} cUSDC</strong></div>
-                 <div class="fp-row"><span>Decrypted Claimed cWBNB</span><strong class="mono">${fmtE6(vals[h.hOutWbnb] ?? 0n, 6)} cWBNB</strong></div>`
-              : ""
-          }
-        </div>
-      `;
+      outEl.textContent = "";
+      const fp = document.createElement("div");
+      fp.className = "privacy-footprint";
+      const rows = [
+        ["Decrypted BUY Input", `${fmtE6(BigInt(vals[h.hBuy]), 6)} cUSDC`, "text-buy"],
+        ["Decrypted SELL Input", `${fmtE6(BigInt(vals[h.hSell]), 6)} cWBNB`, "text-sell"],
+      ];
+      if (h.claimed && !isZeroHandle(h.hOutUsdc) && !isZeroHandle(h.hOutWbnb)) {
+        rows.push(["Decrypted Claimed cUSDC", `${fmtE6(BigInt(vals[h.hOutUsdc]), 6)} cUSDC`, ""]);
+        rows.push(["Decrypted Claimed cWBNB", `${fmtE6(BigInt(vals[h.hOutWbnb]), 6)} cWBNB`, ""]);
+      }
+      for (const [k, v, cls] of rows) {
+        const row = document.createElement("div");
+        row.className = "fp-row";
+        const sp = document.createElement("span");
+        sp.textContent = k;
+        const st = document.createElement("strong");
+        st.className = `mono ${cls}`;
+        st.textContent = v;
+        row.append(sp, st);
+        fp.appendChild(row);
+      }
+      outEl.appendChild(fp);
     }
     setBanner("Authorized EIP-712 decryption succeeded via live Zama KMS!", "ok");
   } catch (err) {
-    setBanner(`ACL / Decryption rejected by Zama KMS: ${err.shortMessage || err.message}`, "err");
+    setBanner(`ACL / Decryption rejected by Zama KMS: ${err?.shortMessage || err?.message || "unknown error"}`, "err");
   } finally {
-    state.busy = false;
+    setBusy(false);
   }
 }
 
 async function handleGrantAudit() {
-  if (state.busy || !state.account || !state.deploy) return;
-  const epId = BigInt(Number($("audit-epoch-id").value || 1));
-  const auditor = ($("audit-address").value || "").trim();
-  if (!isAddress(auditor)) {
-    setBanner("Enter a valid 0x auditor wallet address.", "err");
-    return;
-  }
-  state.busy = true;
+  if (!canWriteOnChain()) return;
+  const acct = state.account;
+  setBusy(true);
   try {
-    const rec = await sendTx(`Granting scoped Epoch #${epId} audit ACL to ${shortHex(auditor)}`, {
-      address: state.deploy.vault,
-      abi: VAULT_ABI,
-      functionName: "grantAuditAccess",
-      args: [epId, auditor],
-    });
-    setBanner(`Scoped audit access granted for Epoch #${epId} only (${txLink(rec.transactionHash)}).`, "ok");
+    const epId = parsePositiveIntString($("audit-epoch-id")?.value, "Epoch ID");
+    const auditor = ($("audit-address")?.value || "").trim();
+    if (!isNonZeroAddress(auditor)) {
+      throw new Error("Enter a valid non-zero 0x auditor wallet address.");
+    }
+    const rec = await sendTx(
+      `Granting scoped Epoch #${epId.toString()} audit ACL to ${shortHex(auditor)}`,
+      { address: state.deploy.vault, abi: VAULT_ABI, functionName: "grantAuditAccess", args: [epId, auditor] },
+      acct
+    );
+    setBanner(
+      [`Scoped audit access granted for Epoch #${epId.toString()} current handles (`, { tx: rec.transactionHash }, "). Re-grant after claiming if unclaimed."],
+      "ok"
+    );
   } catch (err) {
-    setBanner(`grantAuditAccess failed: ${err.shortMessage || err.message}`, "err");
+    setBanner(`grantAuditAccess failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err");
   } finally {
-    state.busy = false;
+    setBusy(false);
   }
 }
 
 function updateEpochStepper(status) {
   const pills = document.querySelectorAll("#epoch-stepper .step-pill");
-  // status: 0=Open, 1=Decrypting, 2=Finalized, 3=Aborted
   const activeIdx = status === 0 ? 0 : status === 1 ? 1 : 3;
   pills.forEach((pill, i) => {
     pill.classList.remove("active", "done");
@@ -773,102 +1177,125 @@ function updateEpochStepper(status) {
 
 function updateEpochActionButtons() {
   const ep = state.inspectedEpoch;
-  const hasWallet = Boolean(state.account && state.deploy);
+  const ready = canWriteOnChain() && !state.inspectedLoading && Boolean(ep && ep.openedAt > 0);
   const nowSec = chainNowSec();
 
   const btnClose = $("btn-close-epoch");
   const btnFin = $("btn-finalize-epoch");
   const btnClaim = $("btn-claim-epoch");
+  const btnAbort = $("btn-abort-epoch");
 
-  if (!ep) {
+  if (!ready || !ep) {
     if (btnClose) btnClose.disabled = true;
     if (btnFin) btnFin.disabled = true;
     if (btnClaim) btnClaim.disabled = true;
+    if (btnAbort) btnAbort.disabled = true;
     return;
   }
 
   const status = Number(ep.status);
   const elapsed = nowSec >= Number(ep.closesAt) + 2;
-  if (btnClose) btnClose.disabled = !hasWallet || status !== 0 || !elapsed;
-  if (btnFin) btnFin.disabled = !hasWallet || status !== 1;
-  const pos = state.inspectedPosition;
-  if (btnClaim) {
-    const settled = status === 2 || status === 3;
-    btnClaim.disabled = !hasWallet || !settled || !pos?.initialized || pos.claimed;
-    btnClaim.textContent =
-      hasWallet && pos?.claimed
-        ? "3. ALREADY CLAIMED"
-        : hasWallet && settled && pos && !pos.initialized
-          ? "3. NOTHING TO CLAIM"
-          : "3. CLAIM FILL / REFUND";
+  const kmsTimedOut = status === 1 && ep.closedAt > 0 && nowSec >= Number(ep.closedAt) + DECRYPT_TIMEOUT_SEC;
+  const staleOracleAbortable = status === 0 && elapsed && !state.isChainlinkLive;
+
+  if (btnClose) btnClose.disabled = !(status === 0 && elapsed && (ep.submissionCount < ep.minQuorum || state.isChainlinkLive));
+  if (btnFin) btnFin.disabled = status !== 1;
+  if (btnClaim) btnClaim.disabled = status !== 2 && status !== 3;
+  if (btnAbort) {
+    btnAbort.disabled = !(kmsTimedOut || staleOracleAbortable);
+    btnAbort.textContent = kmsTimedOut
+      ? "ABORT (1H KMS TIMEOUT)"
+      : staleOracleAbortable
+      ? "ABORT (STALE ORACLE)"
+      : "ABORT TIMEOUT / STALE";
   }
+}
+
+function clearEpochInspectorDisplay(label = "Loading…") {
+  state.inspectedEpoch = null;
+  if ($("ep-status")) $("ep-status").textContent = label;
+  ["ep-subs", "ep-price", "ep-quorum", "ep-net-wbnb", "ep-net-usdc", "ep-h-buy", "ep-h-sell", "ep-h-pub"].forEach((id) => {
+    if ($(id)) $(id).textContent = "—";
+  });
+  updateEpochActionButtons();
 }
 
 async function loadInspectedEpoch(epochId) {
   if (!state.deploy) return;
   const seq = ++state.epochLoadSeq;
-  state.inspectedEpochId = Math.max(1, Number(epochId) || 1);
-  if ($("inspect-epoch-id")) $("inspect-epoch-id").value = String(state.inspectedEpochId);
+  const parsed = Math.max(1, Math.floor(Number(epochId) || 1));
+  state.inspectedEpochId = parsed;
+  state.inspectedLoading = true;
+  if ($("inspect-epoch-id")) $("inspect-epoch-id").value = String(parsed);
+
+  // Clear stale metadata while loading (closes Web L1)
+  clearEpochInspectorDisplay("Loading…");
 
   document.querySelectorAll("[data-jump-ep]").forEach((b) => {
-    b.classList.toggle("active", Number(b.dataset.jumpEp) === state.inspectedEpochId);
+    b.classList.toggle("active", Number(b.dataset.jumpEp) === parsed);
   });
   const curBtn = $("btn-load-current");
   if (curBtn) {
-    curBtn.classList.toggle("active", state.inspectedEpochId === state.currentEpochId);
-    curBtn.textContent = `CURRENT #${state.currentEpochId}`;
+    curBtn.classList.toggle("active", parsed === state.currentEpochId);
+    curBtn.textContent = `CURRENT #${state.currentEpochId || "—"}`;
   }
 
   try {
-    const [sum, ciph, pos] = await Promise.all([
+    const [sum, ciph] = await Promise.all([
       state.publicClient.readContract({
         address: state.deploy.vault,
         abi: VAULT_ABI,
         functionName: "getEpochSummary",
-        args: [BigInt(state.inspectedEpochId)],
+        args: [BigInt(parsed)],
       }),
       state.publicClient.readContract({
         address: state.deploy.vault,
         abi: VAULT_ABI,
         functionName: "getEpochCiphertexts",
-        args: [BigInt(state.inspectedEpochId)],
+        args: [BigInt(parsed)],
       }),
-      state.account
-        ? state.publicClient.readContract({
-            address: state.deploy.vault,
-            abi: VAULT_ABI,
-            functionName: "getPositionHandles",
-            args: [BigInt(state.inspectedEpochId), state.account],
-          })
-        : null,
     ]);
 
     if (seq !== state.epochLoadSeq) return;
+    state.inspectedLoading = false;
+
+    const openedAt = Number(sum[1]);
+    if (openedAt === 0) {
+      clearEpochInspectorDisplay(`Epoch #${parsed} not opened`);
+      return;
+    }
 
     const ep = {
+      epochId: parsed,
       status: Number(sum[0]),
-      openedAt: Number(sum[1]),
+      openedAt,
       closesAt: Number(sum[2]),
       closedAt: Number(sum[3]),
-      clearingPriceE6: Number(sum[4]),
+      clearingPriceE6: BigInt(sum[4]),
       submissionCount: Number(sum[5]),
       minQuorum: Number(sum[6]),
       quorumMet: Boolean(sum[7]),
-      clearedNetWbnb: Number(sum[8]),
-      clearedNetUsdc: Number(sum[9]),
-      reserveUsdcPaid: Number(sum[10]),
-      reserveWbnbPaid: Number(sum[11]),
+      clearedNetWbnb: BigInt(sum[8]),
+      clearedNetUsdc: BigInt(sum[9]),
+      reserveUsdcPaid: BigInt(sum[10]),
+      reserveWbnbPaid: BigInt(sum[11]),
     };
     state.inspectedEpoch = ep;
-    state.inspectedPosition = pos ? { initialized: pos[0], claimed: pos[1] } : null;
     updateEpochStepper(ep.status);
 
     const statusLabel = EPOCH_STATUS_LABELS[ep.status] || `Status ${ep.status}`;
     const badgeClass = ep.status === 2 ? "badge-ok" : ep.status === 3 ? "badge-abort" : "badge-warn";
-    $("ep-status").innerHTML = `<span class="badge ${badgeClass}">${statusLabel}</span>`;
+    const stEl = $("ep-status");
+    if (stEl) {
+      stEl.textContent = "";
+      const b = document.createElement("span");
+      b.className = `badge ${badgeClass}`;
+      b.textContent = statusLabel;
+      stEl.appendChild(b);
+    }
     $("ep-subs").textContent = `${ep.submissionCount} tx`;
     $("ep-price").textContent =
-      ep.clearingPriceE6 > 0 ? `$${fmtE6(ep.clearingPriceE6, 4)} / BNB` : "Snaps on closeEpoch";
+      ep.clearingPriceE6 > 0n ? `$${fmtE6(ep.clearingPriceE6, 4)} / BNB` : "Snaps at closeEpoch";
     $("ep-quorum").textContent =
       ep.status >= 2
         ? `${ep.quorumMet ? "MET" : "NOT MET"} (min k=${ep.minQuorum})`
@@ -885,9 +1312,75 @@ async function loadInspectedEpoch(epochId) {
       : `${shortHex(ciph[3], 8, 4)} | ${shortHex(ciph[4], 8, 4)} | ${shortHex(ciph[5], 8, 4)}`;
 
     updateEpochActionButtons();
-  } catch (err) {
-    console.warn("Failed loading epoch:", err);
+  } catch {
+    if (seq !== state.epochLoadSeq) return;
+    state.inspectedLoading = false;
+    clearEpochInspectorDisplay("RPC load failed");
   }
+}
+
+async function renderScheduleCard(id) {
+  const sc = await state.publicClient.readContract({
+    address: state.deploy.vault,
+    abi: VAULT_ABI,
+    functionName: "schedules",
+    args: [BigInt(id)],
+  });
+  const owner = sc[0];
+  const active = sc[1];
+  const totalSlices = Number(sc[2]);
+  const execSlices = Number(sc[3]);
+  const nextEpochId = Number(sc[4]);
+  const pct = totalSlices > 0 ? Math.round((execSlices / totalSlices) * 100) : 0;
+  const elapsed = isCurrentEpochWindowElapsed();
+  const due = active && state.currentEpochId >= nextEpochId && !elapsed;
+  const isOwner = state.account && owner.toLowerCase() === state.account.toLowerCase();
+
+  return {
+    active,
+    html: `
+      <div class="sched-card mono">
+        <div class="sched-top">
+          <span class="sched-id">SCHEDULE #${String(id).padStart(2, "0")} &middot; ENCRYPTED TWAP</span>
+          <span class="sched-owner">${addrLinkHtml(owner)}</span>
+        </div>
+        <div class="sched-meta">
+          <span>EPOCH ${execSlices}/${totalSlices} (${pct}% COMPLETE)</span>
+          <span>NEXT: EP #${nextEpochId}</span>
+        </div>
+        <div class="sched-bar-track">
+          <div class="sched-bar-fill ${due ? "gold" : ""}" style="width:${pct}%"></div>
+        </div>
+        <div class="sched-actions">
+          <span class="${active ? (due ? "text-sell" : "text-buy") : "text-dim"}">
+            ${
+              active
+                ? due
+                  ? state.account
+                    ? "DUE NOW · READY TO DRIP"
+                    : "DUE NOW · CONNECT TO DRIP"
+                  : elapsed && state.currentEpochId >= nextEpochId
+                  ? `WINDOW ELAPSED · CLOSE EP #${state.currentEpochId} FIRST`
+                  : `ACTIVE · READY EP #${nextEpochId}`
+                : "COMPLETED / CANCELLED"
+            }
+          </span>
+          <div>
+            ${
+              due && canWriteOnChain()
+                ? `<button class="btn-micro mono" data-drip-id="${id}" type="button">EXECUTE SLICE</button>`
+                : ""
+            }
+            ${
+              active && isOwner && canWriteOnChain()
+                ? `<button class="btn-micro mono" data-cancel-id="${id}" type="button">CANCEL</button>`
+                : ""
+            }
+          </div>
+        </div>
+      </div>
+    `,
+  };
 }
 
 async function loadSchedules() {
@@ -903,133 +1396,192 @@ async function loadSchedules() {
     );
     const total = Math.max(0, nextId - 1);
     const badge = $("schedule-count-badge");
-    if (badge) {
-      badge.textContent = "0 ACTIVE";
-      badge.className = "dsp-tag tag-warn mono";
-    }
 
     if (total === 0) {
-      wrap.innerHTML = `<div class="sched-empty mono">No recurring TWAP schedules yet. Switch Order Composer to TWAP to escrow a multi-epoch encrypted DCA wave.</div>`;
+      if (badge) {
+        badge.textContent = "0 LIVE ON-CHAIN";
+        badge.className = "dsp-tag tag-warn mono";
+      }
+      wrap.textContent = "";
+      const empty = document.createElement("div");
+      empty.className = "sched-empty mono";
+      empty.textContent = "No recurring TWAP schedules yet. Switch Order Composer to TWAP to escrow a multi-epoch encrypted wave.";
+      wrap.appendChild(empty);
       return;
     }
 
-    const start = Math.max(1, total - 5);
-    const cards = [];
-    let activeCount = 0;
-    for (let id = total; id >= start; id--) {
-      const sc = await state.publicClient.readContract({
-        address: state.deploy.vault,
-        abi: VAULT_ABI,
-        functionName: "schedules",
-        args: [BigInt(id)],
-      });
-      const owner = sc[0];
-      const active = sc[1];
-      if (active) activeCount++;
-      const totalSlices = Number(sc[2]);
-      const execSlices = Number(sc[3]);
-      const nextEpochId = Number(sc[4]);
-      const pct = totalSlices > 0 ? Math.round((execSlices / totalSlices) * 100) : 0;
-      const due = active && state.currentEpochId >= nextEpochId;
-      const isOwner = state.account && owner.toLowerCase() === state.account.toLowerCase();
-
-      cards.push(`
-        <div class="sched-card mono">
-          <div class="sched-top">
-            <span class="sched-id">SCHEDULE #${String(id).padStart(2, "0")} &middot; ENCRYPTED TWAP</span>
-            <span class="sched-owner">${addrLink(owner)}</span>
-          </div>
-          <div class="sched-meta">
-            <span>EPOCH ${execSlices}/${totalSlices} (${pct}% COMPLETE)</span>
-            <span>NEXT: EP #${nextEpochId}</span>
-          </div>
-          <div class="sched-bar-track">
-            <div class="sched-bar-fill ${due ? "gold" : ""}" style="width:${pct}%"></div>
-          </div>
-          <div class="sched-actions">
-            <span class="${active ? (due ? "text-sell" : "text-buy") : "text-dim"}">
-              ${active ? (due ? (state.account ? "DUE NOW · READY TO DRIP" : "DUE NOW · CONNECT TO DRIP") : `ACTIVE · READY EP #${nextEpochId}`) : "COMPLETED / CANCELLED"}
-            </span>
-            <div>
-              ${
-                due && state.account
-                  ? `<button class="btn-micro mono" data-drip-id="${id}" type="button">EXECUTE SLICE</button>`
-                  : ""
-              }
-              ${
-                active && isOwner
-                  ? `<button class="btn-micro mono" data-cancel-id="${id}" type="button">CANCEL</button>`
-                  : ""
-              }
-            </div>
-          </div>
-        </div>
-      `);
+    let ids = [];
+    if (state.lookupScheduleId != null) {
+      if (state.lookupScheduleId >= 1 && state.lookupScheduleId <= total) {
+        ids = [state.lookupScheduleId];
+      } else {
+        wrap.textContent = "";
+        const empty = document.createElement("div");
+        empty.className = "sched-empty mono";
+        empty.textContent = `Schedule #${state.lookupScheduleId} not found (valid range: 1–${total}).`;
+        wrap.appendChild(empty);
+        return;
+      }
+    } else {
+      const start = Math.max(1, total - 5);
+      for (let id = total; id >= start; id--) ids.push(id);
     }
 
-    wrap.innerHTML = cards.join("");
+    const rendered = await Promise.all(ids.map((id) => renderScheduleCard(id)));
+    const activeCount = rendered.filter((r) => r.active).length;
+
     if (badge) {
-      badge.textContent = total > cards.length ? `${activeCount} ACTIVE IN LATEST ${cards.length}` : `${activeCount} ACTIVE / ${total} TOTAL`;
+      badge.textContent =
+        state.lookupScheduleId != null
+          ? `LOOKUP #${state.lookupScheduleId} / ${total}`
+          : `${activeCount} ACTIVE / ${total} TOTAL`;
       badge.className = activeCount > 0 ? "dsp-tag tag-ok mono" : "dsp-tag tag-warn mono";
     }
 
+    wrap.innerHTML = rendered.map((r) => r.html).join("");
+
     wrap.querySelectorAll("[data-drip-id]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (state.busy) return;
-        state.busy = true;
+        if (!canWriteOnChain()) return;
+        const acct = state.account;
+        setBusy(true);
         try {
-          const rec = await sendTx(`Executing TWAP schedule #${btn.dataset.dripId} slice`, {
-            address: state.deploy.vault,
-            abi: VAULT_ABI,
-            functionName: "executeScheduleSlice",
-            args: [BigInt(btn.dataset.dripId)],
-          });
-          setBanner(`TWAP slice dripped into Epoch #${state.currentEpochId} (${txLink(rec.transactionHash)}).`, "ok");
-          await refreshChainState();
+          const rec = await sendTx(
+            `Executing TWAP schedule #${btn.dataset.dripId} slice`,
+            {
+              address: state.deploy.vault,
+              abi: VAULT_ABI,
+              functionName: "executeScheduleSlice",
+              args: [BigInt(btn.dataset.dripId)],
+            },
+            acct
+          );
+          setBanner([`TWAP slice dripped into Epoch #${state.currentEpochId} (`, { tx: rec.transactionHash }, ")."], "ok");
           await loadSchedules();
           await loadInspectedEpoch(state.currentEpochId);
         } catch (err) {
-          setBanner(`Slice execution failed: ${err.shortMessage || err.message}`, "err");
+          setBanner(`Slice execution failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err");
         } finally {
-          state.busy = false;
+          setBusy(false);
         }
       });
     });
 
     wrap.querySelectorAll("[data-cancel-id]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (state.busy) return;
-        state.busy = true;
+        if (!canWriteOnChain()) return;
+        const acct = state.account;
+        setBusy(true);
         try {
-          const rec = await sendTx(`Cancelling TWAP schedule #${btn.dataset.cancelId}`, {
-            address: state.deploy.vault,
-            abi: VAULT_ABI,
-            functionName: "cancelSchedule",
-            args: [BigInt(btn.dataset.cancelId)],
-          });
-          setBanner(`TWAP schedule cancelled & remaining encrypted balance refunded (${txLink(rec.transactionHash)}).`, "ok");
+          const rec = await sendTx(
+            `Cancelling TWAP schedule #${btn.dataset.cancelId}`,
+            {
+              address: state.deploy.vault,
+              abi: VAULT_ABI,
+              functionName: "cancelSchedule",
+              args: [BigInt(btn.dataset.cancelId)],
+            },
+            acct
+          );
+          setBanner(["TWAP schedule cancelled & remaining encrypted balance refunded (", { tx: rec.transactionHash }, ")."], "ok");
           await loadSchedules();
         } catch (err) {
-          setBanner(`Cancel failed: ${err.shortMessage || err.message}`, "err");
+          setBanner(`Cancel failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err");
         } finally {
-          state.busy = false;
+          setBusy(false);
         }
       });
     });
   } catch (err) {
-    wrap.innerHTML = `<div class="sched-empty mono">Could not load schedules: ${err.message}</div>`;
+    wrap.textContent = "";
+    const empty = document.createElement("div");
+    empty.className = "sched-empty mono";
+    empty.textContent = `Could not load schedules: ${err?.message || "RPC error"}`;
+    wrap.appendChild(empty);
+  }
+}
+
+/**
+ * Verifies that manifest addresses are non-zero, chainId == 97, and on-chain Vault immutable pointers
+ * match the manifest before enabling any write or approval action (closes Web M8).
+ */
+async function verifyOnChainWiring() {
+  const badge = $("wiring-verified-badge");
+  const d = state.deploy;
+  if (!d || Number(d.chainId) !== BSC_TESTNET_CHAIN_ID) {
+    state.wiringVerified = false;
+    if (badge) {
+      badge.textContent = "MANIFEST INVALID";
+      badge.className = "dsp-tag tag-warn mono";
+    }
+    return false;
+  }
+
+  const requiredAddrs = [d.vault, d.reserve, d.oracle, d.cUSDC, d.cWBNB, d.usdcMock, d.wbnbMock];
+  if (!requiredAddrs.every(isNonZeroAddress)) {
+    state.wiringVerified = false;
+    if (badge) {
+      badge.textContent = "INVALID ADDRESS IN MANIFEST";
+      badge.className = "dsp-tag tag-warn mono";
+    }
+    return false;
+  }
+
+  try {
+    const [vUsdc, vWbnb, vOracle, vReserve, rVault, minBuy, minSell] = await Promise.all([
+      state.publicClient.readContract({ address: d.vault, abi: VAULT_ABI, functionName: "cUSDC" }),
+      state.publicClient.readContract({ address: d.vault, abi: VAULT_ABI, functionName: "cWBNB" }),
+      state.publicClient.readContract({ address: d.vault, abi: VAULT_ABI, functionName: "oracle" }),
+      state.publicClient.readContract({ address: d.vault, abi: VAULT_ABI, functionName: "reserve" }),
+      state.publicClient.readContract({ address: d.reserve, abi: RESERVE_ABI, functionName: "vault" }),
+      state.publicClient.readContract({ address: d.vault, abi: VAULT_ABI, functionName: "minActiveBuyUsdc" }),
+      state.publicClient.readContract({ address: d.vault, abi: VAULT_ABI, functionName: "minActiveSellWbnb" }),
+    ]);
+
+    const ok =
+      vUsdc.toLowerCase() === d.cUSDC.toLowerCase() &&
+      vWbnb.toLowerCase() === d.cWBNB.toLowerCase() &&
+      vOracle.toLowerCase() === d.oracle.toLowerCase() &&
+      vReserve.toLowerCase() === d.reserve.toLowerCase() &&
+      rVault.toLowerCase() === d.vault.toLowerCase();
+
+    state.wiringVerified = ok;
+    state.minActiveBuyUsdc = BigInt(minBuy);
+    state.minActiveSellWbnb = BigInt(minSell);
+
+    if ($("min-notional-spec")) {
+      $("min-notional-spec").textContent = `≥ 2 wallets (≥$${fmtE6(state.minActiveBuyUsdc, 0)} cUSDC / ${fmtE6(
+        state.minActiveSellWbnb,
+        2
+      )} cWBNB)`;
+    }
+
+    if (badge) {
+      badge.textContent = ok ? "ON-CHAIN WIRING VERIFIED · 5/5 SOURCIFY" : "WIRING MISMATCH — WRITES LOCKED";
+      badge.className = ok ? "dsp-tag tag-ok mono" : "dsp-tag tag-warn mono";
+    }
+    syncWalletActionStates();
+    return ok;
+  } catch {
+    state.wiringVerified = false;
+    if (badge) {
+      badge.textContent = "ON-CHAIN VERIFICATION FAILED";
+      badge.className = "dsp-tag tag-warn mono";
+    }
+    syncWalletActionStates();
+    return false;
   }
 }
 
 async function refreshChainState() {
   if (!state.deploy) return;
   try {
-    const [latestBlock, oracleData, currId, availUsdc, availWbnb] = await Promise.all([
+    const [latestBlock, oracleTry, currId, availUsdc, availWbnb] = await Promise.all([
       state.publicClient.getBlock(),
       state.publicClient.readContract({
         address: state.deploy.oracle,
         abi: ORACLE_ABI,
-        functionName: "getPriceE6",
+        functionName: "tryGetPriceE6",
       }),
       state.publicClient.readContract({
         address: state.deploy.vault,
@@ -1048,10 +1600,11 @@ async function refreshChainState() {
       }),
     ]);
 
+    state.lastSyncedBlock = latestBlock.number;
     state.chainClockOffset = Number(latestBlock.timestamp) - Math.floor(Date.now() / 1000);
-    state.priceE6 = Number(oracleData[0]);
-    state.isChainlinkLive = Boolean(oracleData[2]);
-    const epochMoved = state.currentEpochId !== Number(currId);
+    state.isChainlinkLive = Boolean(oracleTry[0]);
+    state.priceE6 = BigInt(oracleTry[1]);
+    state.oracleUpdatedAt = Number(oracleTry[2]);
     state.currentEpochId = Number(currId);
 
     const currSummary = await state.publicClient.readContract({
@@ -1061,19 +1614,20 @@ async function refreshChainState() {
       args: [currId],
     });
     state.currentEpochClosesAt = Number(currSummary[2]);
-    state.currentEpochSubs = Number(currSummary[5]);
-    state.currentEpochMinQuorum = Number(currSummary[6]) || state.currentEpochMinQuorum;
-    if (!state.amountTouched && state.side === "buy") $("input-amount").value = (state.priceE6 / 1e6).toFixed(2);
 
-    $("top-price").textContent = `$${fmtE6(state.priceE6, 2)}${state.isChainlinkLive ? "" : " (FALLBACK)"}`;
-    $("top-price").classList.toggle("text-danger", !state.isChainlinkLive);
-    const oracleSource = $("oracle-source");
-    if (oracleSource) {
-      oracleSource.textContent = state.isChainlinkLive ? "Chainlink BNB/USD (live)" : "Fallback price, Chainlink is stale";
-      oracleSource.className = state.isChainlinkLive ? "" : "text-danger";
-    }
+    const ageMin = state.oracleUpdatedAt > 0 ? Math.max(0, Math.round((chainNowSec() - state.oracleUpdatedAt) / 60)) : null;
+
+    $("top-price").textContent = state.isChainlinkLive ? `$${fmtE6(state.priceE6, 2)}` : "STALE";
     $("top-epoch").textContent = `#${state.currentEpochId}`;
     $("top-reserve").textContent = `${fmtE6(availUsdc, 0)} cUSDC · ${fmtE6(availWbnb, 1)} cWBNB`;
+    if ($("top-sync-chip")) {
+      $("top-sync-chip").textContent = `CHAIN 97 · BLK #${state.lastSyncedBlock.toString()}${ageMin !== null ? ` · FEED ${ageMin}m` : ""}`;
+    }
+    if ($("oracle-source")) {
+      $("oracle-source").textContent = state.isChainlinkLive
+        ? `Live Chainlink (${ageMin ?? 0}m old) at closeEpoch`
+        : "Chainlink STALE (>1h) — settlement paused";
+    }
     if ($("analyzer-epoch-tag")) $("analyzer-epoch-tag").textContent = `EPOCH #${state.currentEpochId}`;
     if ($("col3-epoch-title")) $("col3-epoch-title").textContent = `EPOCH #${state.currentEpochId} & TWAP SCHEDULES`;
     const curBtn = $("btn-load-current");
@@ -1081,8 +1635,10 @@ async function refreshChainState() {
 
     updateComposerUI();
     updateCountdown();
-    if (epochMoved) await loadSchedules();
   } catch (err) {
+    state.isChainlinkLive = false;
+    if ($("top-price")) $("top-price").textContent = "RPC STALE";
+    if ($("oracle-source")) $("oracle-source").textContent = "RPC sync failed";
     console.warn("Chain refresh warning:", err);
   }
 }
@@ -1091,7 +1647,8 @@ function updateCountdown() {
   const el = $("top-timer");
   if (!el || !state.currentEpochClosesAt) return;
   const rem = state.currentEpochClosesAt - chainNowSec();
-  el.textContent = rem > 0 ? `${rem}s LEFT` : "READY TO CLOSE";
+  el.textContent = rem > 0 ? `${rem}s` : "ELAPSED";
+  updateComposerUI();
   updateEpochActionButtons();
 }
 
@@ -1100,6 +1657,8 @@ function renderProofsAndContracts() {
   const contractsEl = $("contracts-table-wrap");
   const hcuEl = $("hcu-table-wrap");
   const scBody = $("sc-table-body");
+  const scTag = $("sc-status-tag");
+  const scFooter = $("sc-footer-strip");
 
   if (state.proof && proofEl) {
     const p = state.proof;
@@ -1110,85 +1669,127 @@ function renderProofsAndContracts() {
     const subGasDelta =
       Math.max(ep1.submitIntentTelemetry.gasBuy, ep1.submitIntentTelemetry.gasSell, ep1.submitIntentTelemetry.gasDecoy) -
       Math.min(ep1.submitIntentTelemetry.gasBuy, ep1.submitIntentTelemetry.gasSell, ep1.submitIntentTelemetry.gasDecoy);
+    const subLogDelta =
+      Math.max(ep1.submitIntentTelemetry.logsBuy, ep1.submitIntentTelemetry.logsSell, ep1.submitIntentTelemetry.logsDecoy) -
+      Math.min(ep1.submitIntentTelemetry.logsBuy, ep1.submitIntentTelemetry.logsSell, ep1.submitIntentTelemetry.logsDecoy);
     const claimGasDelta =
       Math.max(ep1.claimTelemetry.gasBuy, ep1.claimTelemetry.gasSell, ep1.claimTelemetry.gasDecoy) -
       Math.min(ep1.claimTelemetry.gasBuy, ep1.claimTelemetry.gasSell, ep1.claimTelemetry.gasDecoy);
+    const claimLogDelta =
+      Math.max(ep1.claimTelemetry.logsBuy, ep1.claimTelemetry.logsSell, ep1.claimTelemetry.logsDecoy) -
+      Math.min(ep1.claimTelemetry.logsBuy, ep1.claimTelemetry.logsSell, ep1.claimTelemetry.logsDecoy);
+
+    const allZeroParity = subLogDelta === 0 && claimGasDelta === 0 && claimLogDelta === 0;
+
+    if (scTag) {
+      scTag.textContent = allZeroParity ? "RECORDED · Δ 0 CLAIM PARITY" : "VARIANCE DETECTED";
+      scTag.className = allZeroParity ? "dsp-tag tag-ok mono" : "dsp-tag tag-warn mono";
+    }
+    if (scFooter) {
+      scFooter.textContent = "";
+      scFooter.append(
+        Object.assign(document.createElement("span"), { className: "live-dot" }),
+        document.createTextNode(
+          `RECORDED CHAIN 97 ARTIFACT · EPOCH #${ep1.epochId} (${p.executedAt ? p.executedAt.slice(0, 10) : "v2.0"})`
+        )
+      );
+    }
 
     if (scBody) {
-      const claimRow = state.hcu?.find((r) => r.fn.startsWith("claim"));
-      const depthM = claimRow ? (claimRow.depthHcu / 1e6).toFixed(2) : "2.29";
-      const depthPct = claimRow ? ((claimRow.depthHcu / 5_000_000) * 100).toFixed(1) : "45.8";
+      const claimRow = Array.isArray(state.hcu) ? state.hcu.find((r) => r.fn.startsWith("claim")) : null;
+      const depthStr = claimRow ? `${(claimRow.depthHcu / 1e6).toFixed(2)}M` : "N/A";
+      const depthPctStr = claimRow ? `${((claimRow.depthHcu / 5_000_000) * 100).toFixed(1)}% · Δ 0` : "Unavailable";
+
       scBody.innerHTML = `
         <tr>
           <td>submitIntent Logs</td>
-          <td>${ep1.submitIntentTelemetry.logsBuy}</td>
-          <td>${ep1.submitIntentTelemetry.logsSell}</td>
-          <td>${ep1.submitIntentTelemetry.logsDecoy}</td>
-          <td class="text-sell">Δ 0 LOGS &#10003;</td>
+          <td>${Number(ep1.submitIntentTelemetry.logsBuy)}</td>
+          <td>${Number(ep1.submitIntentTelemetry.logsSell)}</td>
+          <td>${Number(ep1.submitIntentTelemetry.logsDecoy)}</td>
+          <td class="${subLogDelta === 0 ? "text-sell" : "text-buy"}">Δ ${subLogDelta} LOGS</td>
+        </tr>
+        <tr>
+          <td>submitIntent Gas</td>
+          <td>${Number(ep1.submitIntentTelemetry.gasBuy).toLocaleString()}</td>
+          <td>${Number(ep1.submitIntentTelemetry.gasSell).toLocaleString()}</td>
+          <td>${Number(ep1.submitIntentTelemetry.gasDecoy).toLocaleString()}</td>
+          <td class="${subGasDelta <= 128 ? "text-sell" : "text-buy"}">Δ ${subGasDelta} GAS</td>
         </tr>
         <tr>
           <td>claim() GasUsed</td>
-          <td>${ep1.claimTelemetry.gasBuy.toLocaleString()}</td>
-          <td>${ep1.claimTelemetry.gasSell.toLocaleString()}</td>
-          <td>${ep1.claimTelemetry.gasDecoy.toLocaleString()}</td>
-          <td class="text-sell">Δ ${claimGasDelta} GAS &#10003;</td>
+          <td>${Number(ep1.claimTelemetry.gasBuy).toLocaleString()}</td>
+          <td>${Number(ep1.claimTelemetry.gasSell).toLocaleString()}</td>
+          <td>${Number(ep1.claimTelemetry.gasDecoy).toLocaleString()}</td>
+          <td class="${claimGasDelta === 0 ? "text-sell" : "text-buy"}">Δ ${claimGasDelta} GAS</td>
         </tr>
         <tr>
           <td>claim() Logs</td>
-          <td>${ep1.claimTelemetry.logsBuy}</td>
-          <td>${ep1.claimTelemetry.logsSell}</td>
-          <td>${ep1.claimTelemetry.logsDecoy}</td>
-          <td class="text-sell">Δ 0 LOGS &#10003;</td>
+          <td>${Number(ep1.claimTelemetry.logsBuy)}</td>
+          <td>${Number(ep1.claimTelemetry.logsSell)}</td>
+          <td>${Number(ep1.claimTelemetry.logsDecoy)}</td>
+          <td class="${claimLogDelta === 0 ? "text-sell" : "text-buy"}">Δ ${claimLogDelta} LOGS</td>
         </tr>
         <tr>
-          <td>HCU Depth (5M Cap)</td>
-          <td>${depthM}M</td>
-          <td>${depthM}M</td>
-          <td>${depthM}M</td>
-          <td class="text-sell">${depthPct}% &middot; Δ 0 &#10003;</td>
-        </tr>
-        <tr>
-          <td>Direction Leaked</td>
-          <td>0 bits</td>
-          <td>0 bits</td>
-          <td>0 bits</td>
-          <td class="text-sell">UNIFORM &#10003;</td>
+          <td>Foundry Depth (5M Cap)</td>
+          <td>${escHtml(depthStr)}</td>
+          <td>${escHtml(depthStr)}</td>
+          <td>${escHtml(depthStr)}</td>
+          <td class="${claimRow ? "text-sell" : "text-dim"}">${escHtml(depthPctStr)}</td>
         </tr>
       `;
     }
 
-    if ($("hero-gas-delta")) $("hero-gas-delta").textContent = `${claimGasDelta} gas / 0 logs`;
-    if ($("hero-cow-res")) $("hero-cow-res").textContent = `${ep1.kmsDecryption.reserveEpochsDelta} Reserve tx`;
-    if ($("hero-quorum")) $("hero-quorum").textContent = `${(ep1.kmsDecryption.latencyMs / 1000).toFixed(1)}s KMS`;
+    const ep3Tuple = `(${Boolean(ep3.kmsDecryption.quorumMet)}, ${Number(ep3.kmsDecryption.netWbnbFromReserve)}, ${Number(
+      ep3.kmsDecryption.netUsdcFromReserve
+    )})`;
+    const ep3RefundVerified = ep3.refundVerification?.refundExactMatch === true;
 
     proofEl.innerHTML = `
       <div class="proof-cards">
         <div class="proof-card">
-          <h3>Epoch #${ep1.epochId}: 100% Antiphase CoW Match</h3>
+          <h3>Epoch #${Number(ep1.epochId)}: 100% Antiphase CoW Match</h3>
           <div class="meta-list">
-            <div><span class="badge badge-ok">0 Reserve Touch</span> &middot; KMS ${(ep1.kmsDecryption.latencyMs / 1000).toFixed(1)}s</div>
-            <div>Net Decrypted: <span class="mono">(${ep1.kmsDecryption.quorumMet}, ${ep1.kmsDecryption.netWbnbFromReserve}, ${ep1.kmsDecryption.netUsdcFromReserve})</span></div>
-            <div>submitIntent: ${txLink(ep1.txs.submitBuy, "BUY")} &middot; ${txLink(ep1.txs.submitSell, "SELL")} &middot; ${txLink(ep1.txs.submitDecoy, "DECOY")}</div>
-            <div>Finalize: ${txLink(ep1.txs.finalizeEpoch)} &middot; Audit ACL: ${txLink(ep1.txs.grantAuditAccess)}</div>
-            <div>Unauthorized Auditor Refused: <strong class="text-sell">${ep1.userAndAuditVerification.unauthorizedAuditorRefused ? "VERIFIED LIVE" : "FAIL"}</strong></div>
+            <div><span class="badge ${ep1.kmsDecryption.reserveEpochsDelta === 0 ? "badge-ok" : "badge-warn"}">${Number(
+      ep1.kmsDecryption.reserveEpochsDelta
+    )} Reserve Touch</span> &middot; KMS ${(Number(ep1.kmsDecryption.latencyMs) / 1000).toFixed(1)}s</div>
+            <div>Net Decrypted: <span class="mono">(${Boolean(ep1.kmsDecryption.quorumMet)}, ${Number(
+      ep1.kmsDecryption.netWbnbFromReserve
+    )}, ${Number(ep1.kmsDecryption.netUsdcFromReserve)})</span></div>
+            <div>submitIntent: ${txLinkHtml(ep1.txs.submitBuy, "BUY")} &middot; ${txLinkHtml(
+      ep1.txs.submitSell,
+      "SELL"
+    )} &middot; ${txLinkHtml(ep1.txs.submitDecoy, "DECOY")}</div>
+            <div>Finalize: ${txLinkHtml(ep1.txs.finalizeEpoch)} &middot; Audit ACL: ${txLinkHtml(ep1.txs.grantAuditAccess)}</div>
+            <div>Unauthorized Auditor Refused: <strong class="${
+              ep1.userAndAuditVerification.unauthorizedAuditorRefused ? "text-sell" : "text-danger"
+            }">${ep1.userAndAuditVerification.unauthorizedAuditorRefused ? "VERIFIED LIVE" : "UNVERIFIED"}</strong></div>
           </div>
         </div>
         <div class="proof-card">
-          <h3>Epoch #${ep2.epochId}: Partial CoW + Reserve</h3>
+          <h3>Epoch #${Number(ep2.epochId)}: Partial CoW + Reserve</h3>
           <div class="meta-list">
-            <div><span class="badge badge-warn">Residual Only</span> &middot; KMS ${(ep2.kmsDecryption.latencyMs / 1000).toFixed(1)}s</div>
-            <div>Net cWBNB Filled by Reserve: <span class="mono">${fmtE6(ep2.kmsDecryption.netWbnbFromReserve, 6)} cWBNB</span></div>
-            <div>Close: ${txLink(ep2.txs.closeEpoch)} &middot; Finalize: ${txLink(ep2.txs.finalizeEpoch)}</div>
-            <div>Claims: ${txLink(ep2.txs.claimBuy, "Alice")} &middot; ${txLink(ep2.txs.claimSell, "Bob")}</div>
+            <div><span class="badge badge-warn">Residual Only</span> &middot; KMS ${(
+              Number(ep2.kmsDecryption.latencyMs) / 1000
+            ).toFixed(1)}s</div>
+            <div>Net cWBNB Filled by Reserve: <span class="mono">${fmtE6(
+              BigInt(ep2.kmsDecryption.netWbnbFromReserve),
+              6
+            )} cWBNB</span></div>
+            <div>Close: ${txLinkHtml(ep2.txs.closeEpoch)} &middot; Finalize: ${txLinkHtml(ep2.txs.finalizeEpoch)}</div>
+            <div>Claims: ${txLinkHtml(ep2.txs.claimBuy, "Alice")} &middot; ${txLinkHtml(ep2.txs.claimSell, "Bob")}</div>
           </div>
         </div>
         <div class="proof-card">
-          <h3>Epoch #${ep3.epochId}: Sybil Decoy Blocked</h3>
+          <h3>Epoch #${Number(ep3.epochId)}: Dust &amp; Decoy Sybil Blocked</h3>
           <div class="meta-list">
-            <div><span class="badge badge-abort">Masked Abort</span> &middot; KMS ${(ep3.kmsDecryption.latencyMs / 1000).toFixed(1)}s</div>
-            <div>1 Active + 1 Decoy &rarr; <span class="mono">(quorum=false, 0, 0)</span></div>
-            <div>Close: ${txLink(ep3.txs.closeEpoch)} &middot; Finalize: ${txLink(ep3.txs.finalizeEpoch)}</div>
-            <div>100% Encrypted Refund: ${txLink(ep3.txs.claimRefund, "Alice Refund")}</div>
+            <div><span class="badge ${ep3.kmsDecryption.quorumMet ? "badge-warn" : "badge-abort"}">${
+      ep3.kmsDecryption.quorumMet ? "Quorum Met" : "Masked Abort"
+    }</span> &middot; KMS ${(Number(ep3.kmsDecryption.latencyMs) / 1000).toFixed(1)}s</div>
+            <div>Decrypted Tuple &rarr; <span class="mono">${escHtml(ep3Tuple)}</span></div>
+            <div>Close: ${txLinkHtml(ep3.txs.closeEpoch)} &middot; Finalize: ${txLinkHtml(ep3.txs.finalizeEpoch)}</div>
+            <div>Refund Claim: ${txLinkHtml(ep3.txs.claimRefund, "Alice Refund")} (${
+      ep3RefundVerified ? "balance verified live" : "receipt recorded"
+    })</div>
           </div>
         </div>
       </div>
@@ -1196,44 +1797,55 @@ function renderProofsAndContracts() {
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>Live BSC Testnet Call</th><th>BUY</th><th>SELL</th><th>DECOY (0,0)</th><th>Variance</th></tr>
+            <tr><th>Recorded Chain 97 Call (Ep #${Number(ep1.epochId)})</th><th>BUY</th><th>SELL</th><th>DECOY (0,0)</th><th>Measured Delta</th></tr>
           </thead>
           <tbody>
             <tr>
               <td class="mono">submitIntent gasUsed</td>
-              <td class="mono">${ep1.submitIntentTelemetry.gasBuy.toLocaleString()}</td>
-              <td class="mono">${ep1.submitIntentTelemetry.gasSell.toLocaleString()}</td>
-              <td class="mono">${ep1.submitIntentTelemetry.gasDecoy.toLocaleString()}</td>
-              <td><span class="badge ${subGasDelta <= 128 ? "badge-ok" : "badge-warn"}">${subGasDelta === 0 ? "Δ 0 gas" : `Δ ${subGasDelta} gas (ZKPoK calldata · 0 exec diff)`}</span></td>
+              <td class="mono">${Number(ep1.submitIntentTelemetry.gasBuy).toLocaleString()}</td>
+              <td class="mono">${Number(ep1.submitIntentTelemetry.gasSell).toLocaleString()}</td>
+              <td class="mono">${Number(ep1.submitIntentTelemetry.gasDecoy).toLocaleString()}</td>
+              <td><span class="badge ${subGasDelta <= 128 ? "badge-ok" : "badge-warn"}">Δ ${subGasDelta} gas</span></td>
             </tr>
             <tr>
               <td class="mono">submitIntent logs</td>
-              <td class="mono">${ep1.submitIntentTelemetry.logsBuy}</td>
-              <td class="mono">${ep1.submitIntentTelemetry.logsSell}</td>
-              <td class="mono">${ep1.submitIntentTelemetry.logsDecoy}</td>
-              <td><span class="badge badge-ok">Δ 0 logs</span></td>
+              <td class="mono">${Number(ep1.submitIntentTelemetry.logsBuy)}</td>
+              <td class="mono">${Number(ep1.submitIntentTelemetry.logsSell)}</td>
+              <td class="mono">${Number(ep1.submitIntentTelemetry.logsDecoy)}</td>
+              <td><span class="badge ${subLogDelta === 0 ? "badge-ok" : "badge-warn"}">Δ ${subLogDelta} logs</span></td>
             </tr>
             <tr>
               <td class="mono">claim gasUsed</td>
-              <td class="mono">${ep1.claimTelemetry.gasBuy.toLocaleString()}</td>
-              <td class="mono">${ep1.claimTelemetry.gasSell.toLocaleString()}</td>
-              <td class="mono">${ep1.claimTelemetry.gasDecoy.toLocaleString()}</td>
-              <td><span class="badge badge-ok">Δ ${claimGasDelta} gas</span></td>
+              <td class="mono">${Number(ep1.claimTelemetry.gasBuy).toLocaleString()}</td>
+              <td class="mono">${Number(ep1.claimTelemetry.gasSell).toLocaleString()}</td>
+              <td class="mono">${Number(ep1.claimTelemetry.gasDecoy).toLocaleString()}</td>
+              <td><span class="badge ${claimGasDelta === 0 ? "badge-ok" : "badge-warn"}">Δ ${claimGasDelta} gas</span></td>
             </tr>
             <tr>
               <td class="mono">claim logs</td>
-              <td class="mono">${ep1.claimTelemetry.logsBuy}</td>
-              <td class="mono">${ep1.claimTelemetry.logsSell}</td>
-              <td class="mono">${ep1.claimTelemetry.logsDecoy}</td>
-              <td><span class="badge badge-ok">Δ 0 logs</span></td>
+              <td class="mono">${Number(ep1.claimTelemetry.logsBuy)}</td>
+              <td class="mono">${Number(ep1.claimTelemetry.logsSell)}</td>
+              <td class="mono">${Number(ep1.claimTelemetry.logsDecoy)}</td>
+              <td><span class="badge ${claimLogDelta === 0 ? "badge-ok" : "badge-warn"}">Δ ${claimLogDelta} logs</span></td>
             </tr>
           </tbody>
         </table>
       </div>
     `;
+  } else {
+    if (scTag) {
+      scTag.textContent = "ARTIFACT UNAVAILABLE";
+      scTag.className = "dsp-tag tag-warn mono";
+    }
+    if (scBody) {
+      scBody.innerHTML = `<tr><td colspan="5" class="muted">Proof artifact unavailable.</td></tr>`;
+    }
+    if (proofEl) {
+      proofEl.innerHTML = `<p class="muted mono">Proof artifact unavailable.</p>`;
+    }
   }
 
-  if (state.hcu && hcuEl) {
+  if (Array.isArray(state.hcu) && hcuEl) {
     hcuEl.innerHTML = `
       <table>
         <thead>
@@ -1242,24 +1854,26 @@ function renderProofsAndContracts() {
         <tbody>
           ${state.hcu
             .map((r) => {
-              const txPct = Math.min(100, (r.txHcu / 20_000_000) * 100);
-              const depthPct = Math.min(100, (r.depthHcu / 5_000_000) * 100);
+              const txNum = Number(r.txHcu) || 0;
+              const depthNum = Number(r.depthHcu) || 0;
+              const txPct = Math.min(100, (txNum / 20_000_000) * 100);
+              const depthPct = Math.min(100, (depthNum / 5_000_000) * 100);
               return `
                 <tr>
-                  <td class="mono">${r.fn}</td>
+                  <td class="mono">${escHtml(r.fn)}</td>
                   <td>
                     <div class="meter-wrap">
-                      <span class="mono">${r.txHcu.toLocaleString()} (${txPct.toFixed(1)}%)</span>
-                      <div class="meter-track"><div class="meter-fill" style="width:${Math.max(txPct, r.txHcu > 0 ? 3 : 0)}%"></div></div>
+                      <span class="mono">${txNum.toLocaleString()} (${txPct.toFixed(1)}%)</span>
+                      <div class="meter-track"><div class="meter-fill" style="width:${Math.max(txPct, txNum > 0 ? 3 : 0)}%"></div></div>
                     </div>
                   </td>
                   <td>
                     <div class="meter-wrap">
-                      <span class="mono">${r.depthHcu.toLocaleString()} (${depthPct.toFixed(1)}%)</span>
-                      <div class="meter-track"><div class="meter-fill ${depthPct > 35 ? "gold" : ""}" style="width:${Math.max(depthPct, r.depthHcu > 0 ? 3 : 0)}%"></div></div>
+                      <span class="mono">${depthNum.toLocaleString()} (${depthPct.toFixed(1)}%)</span>
+                      <div class="meter-track"><div class="meter-fill ${depthPct > 35 ? "gold" : ""}" style="width:${Math.max(depthPct, depthNum > 0 ? 3 : 0)}%"></div></div>
                     </div>
                   </td>
-                  <td><span class="badge badge-ok">${r.variance}</span></td>
+                  <td><span class="badge badge-ok">${escHtml(r.variance)}</span></td>
                 </tr>
               `;
             })
@@ -1267,16 +1881,18 @@ function renderProofsAndContracts() {
         </tbody>
       </table>
     `;
+  } else if (hcuEl) {
+    hcuEl.innerHTML = `<p class="muted mono">HCU telemetry artifact unavailable.</p>`;
   }
 
   if (state.deploy && contractsEl) {
     const d = state.deploy;
     const rows = [
-      ["AntiphaseVault", d.vault, "Core FHE CoW Batch TWAP/DCA Vault (ZamaMultiChainConfig)", true],
-      ["AntiphaseReserve", d.reserve, "Post-Netting Residual Backstop Reserve (Plaintext Solvency Guard)", true],
-      ["AntiphasePriceOracle", d.oracle, "Chainlink BNB/USD 1e6 Normalizer + Staleness Guard", true],
+      ["AntiphaseVault (v2.0)", d.vault, "Core FHE CoW Batch TWAP/DCA Vault (immutable oracle & reserve, $10 quorum floor)", true],
+      ["AntiphaseReserve (v2.0)", d.reserve, "Bind-Once Residual Backstop Reserve (24h withdraw timelock, Decrypting guard)", true],
+      ["AntiphasePriceOracle (v2.0)", d.oracle, "Ownerless Immutable Chainlink BNB/USD Normalizer (<=1h freshness, zero fallback)", true],
       ["ConfidentialWBNB (cWBNB)", d.cWBNB, "Canonical OpenZeppelin ERC7984ERC20Wrapper (6 dec, rate 1e12)", true],
-      ["WBNBMock", d.wbnbMock, "Testnet Wrapped BNB (18 dec, deposit + capped faucet)", true],
+      ["WBNBMock (v2.0)", d.wbnbMock, "Faucet-Only Testnet Wrapped BNB (18 dec, capped 100 WBNB/call)", true],
       ["Zama cUSDCMock (Official)", d.cUSDC, "Official Zama BSC Testnet ERC-7984 USDC Wrapper", false],
       ["Chainlink BNB/USD (Official)", d.chainlinkBnbUsd, "Live Chainlink AggregatorV3 Feed (8 decimals)", false],
     ];
@@ -1290,11 +1906,11 @@ function renderProofsAndContracts() {
             .map(
               ([name, addr, role, sourcify]) => `
             <tr>
-              <td><strong>${name}</strong></td>
-              <td class="mono">${addrLink(addr, addr)}</td>
-              <td class="muted">${role}</td>
+              <td><strong>${escHtml(name)}</strong></td>
+              <td class="mono">${addrLinkHtml(addr, addr)}</td>
+              <td class="muted">${escHtml(role)}</td>
               <td>${
-                sourcify
+                sourcify && isNonZeroAddress(addr)
                   ? `<a href="${SOURCIFY_REPO_BASE}/${addr}/" target="_blank" rel="noopener noreferrer" class="badge badge-ok">Sourcify Exact Match</a>`
                   : `<span class="badge badge-warn">Canonical Protocol</span>`
               }</td>
@@ -1309,48 +1925,35 @@ function renderProofsAndContracts() {
 }
 
 function wireEvents() {
-  // Hero CTAs
-  $("btn-jump-desk")?.addEventListener("click", () => {
-    switchTab("desk");
-    $("workspace-anchor")?.scrollIntoView({ behavior: "smooth" });
-  });
-  $("btn-jump-proofs")?.addEventListener("click", () => {
-    switchTab("proofs");
-    $("workspace-anchor")?.scrollIntoView({ behavior: "smooth" });
-  });
-
-  // Side-Channel Privacy Lens toggles
   document.querySelectorAll("[data-lens]").forEach((btn) => {
     btn.addEventListener("click", () => updateSideChannelLens(btn.dataset.lens));
   });
 
-  // Tabs
   document.querySelectorAll(".tab").forEach((tab) => {
     tab.addEventListener("click", () => switchTab(tab.dataset.tab));
   });
 
-  // Quick BNB-equivalent fill buttons
   document.querySelectorAll("[data-bnb-eq]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const bnb = Number(btn.dataset.bnbEq);
-      state.amountTouched = true;
-      if (state.side === "buy") {
-        $("input-amount").value = (bnb * (state.priceE6 / 1e6)).toFixed(2);
+      if (state.busy) return;
+      const bnbE6 = parseUnits6(btn.dataset.bnbEq);
+      if (state.side === "buy" && state.priceE6 > 0n) {
+        const usdE6 = (bnbE6 * state.priceE6) / 1_000_000n;
+        $("input-amount").value = fmtE6(usdE6, 2).replaceAll(",", "");
       } else if (state.side === "sell") {
-        $("input-amount").value = bnb.toFixed(2);
+        $("input-amount").value = fmtE6(bnbE6, 2).replaceAll(",", "");
       }
       updateComposerUI();
     });
   });
 
-  // Quick Epoch Jump pills
   document.querySelectorAll("[data-jump-ep]").forEach((btn) => {
     btn.addEventListener("click", () => loadInspectedEpoch(Number(btn.dataset.jumpEp)));
   });
 
-  // Composer mode & side
   document.querySelectorAll("[data-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.busy) return;
       state.mode = btn.dataset.mode;
       document.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("active", b === btn));
       updateComposerUI();
@@ -1359,29 +1962,52 @@ function wireEvents() {
 
   document.querySelectorAll("[data-side]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.busy) return;
       state.side = btn.dataset.side;
       document.querySelectorAll("[data-side]").forEach((b) => b.classList.toggle("active", b === btn));
-      state.amountTouched = false;
-      if (state.side === "buy") $("input-amount").value = (state.priceE6 / 1e6).toFixed(2);
+      if (state.side === "buy" && state.priceE6 > 0n) {
+        $("input-amount").value = fmtE6(state.priceE6, 2).replaceAll(",", "");
+      }
       if (state.side === "sell") $("input-amount").value = "1.00";
       updateComposerUI();
     });
   });
 
-  $("input-amount")?.addEventListener("input", () => {
-    state.amountTouched = true;
-    updateComposerUI();
-  });
+  $("input-amount")?.addEventListener("input", updateComposerUI);
   $("input-slices")?.addEventListener("input", updateComposerUI);
+
+  // Clear decrypted receipt immediately when selection inputs change (closes Web M2)
+  $("receipt-epoch-id")?.addEventListener("input", () => clearReceiptOutput());
+  $("receipt-trader-addr")?.addEventListener("input", () => clearReceiptOutput());
+
+  // Schedule ID Lookup (closes Web L4)
+  $("btn-lookup-sched")?.addEventListener("click", async () => {
+    const raw = ($("lookup-sched-id")?.value || "").trim();
+    if (!/^[1-9]\d*$/.test(raw)) {
+      setBanner("Enter a positive integer Schedule ID to look up.", "err");
+      return;
+    }
+    state.lookupScheduleId = Number(raw);
+    $("btn-reset-sched")?.classList.remove("hidden");
+    await loadSchedules();
+  });
+  $("btn-reset-sched")?.addEventListener("click", async () => {
+    state.lookupScheduleId = null;
+    if ($("lookup-sched-id")) $("lookup-sched-id").value = "";
+    $("btn-reset-sched")?.classList.add("hidden");
+    await loadSchedules();
+  });
 
   $("btn-connect")?.addEventListener("click", connectWallet);
   $("btn-faucet-usdc")?.addEventListener("click", handleFaucetUsdc);
   $("btn-faucet-wbnb")?.addEventListener("click", handleFaucetWbnb);
   $("btn-approve-ops")?.addEventListener("click", handleApproveOperators);
+  $("btn-revoke-ops")?.addEventListener("click", handleRevokeOperators);
   $("btn-submit-intent")?.addEventListener("click", handleSubmitIntent);
-  $("btn-close-epoch")?.addEventListener("click", handleCloseEpoch);
+  $("btn-close-epoch")?.addEventListener("click", () => handleCloseEpoch());
   $("btn-finalize-epoch")?.addEventListener("click", handleFinalizeEpoch);
   $("btn-claim-epoch")?.addEventListener("click", handleClaimEpoch);
+  $("btn-abort-epoch")?.addEventListener("click", handleAbortEpoch);
   $("btn-load-epoch")?.addEventListener("click", () => loadInspectedEpoch($("inspect-epoch-id").value));
   $("btn-load-current")?.addEventListener("click", () => loadInspectedEpoch(state.currentEpochId));
   $("btn-refresh-chain")?.addEventListener("click", async () => {
@@ -1399,38 +2025,49 @@ function wireEvents() {
       bindWalletAccount(accs?.[0] || null);
       await refreshWalletReadiness();
       await loadSchedules();
-      await loadInspectedEpoch(state.inspectedEpochId);
     });
-    window.ethereum.on("chainChanged", () => {
+    window.ethereum.on("chainChanged", async () => {
       state.zamaSdk = null;
-      refreshWalletReadiness();
+      clearReceiptOutput();
+      await readWalletChainId();
+      await refreshWalletReadiness();
     });
+  }
+}
+
+async function safeFetchJson(url) {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
   }
 }
 
 async function bootstrap() {
   initOscilloscope();
   wireEvents();
+
+  // Load each artifact independently so a missing telemetry file never disables the desk (closes Web L6)
+  const [depRes, proofRes, hcuRes] = await Promise.all([
+    safeFetchJson("/data/bsc-testnet.json"),
+    safeFetchJson("/data/bsc-testnet-e2e-proof.json"),
+    safeFetchJson("/data/hcu-telemetry.json"),
+  ]);
+  state.deploy = depRes;
+  state.proof = proofRes;
+  state.hcu = hcuRes;
+
   updateSideChannelLens("buy");
-
-  try {
-    const [depRes, proofRes, hcuRes] = await Promise.all([
-      fetch("/data/bsc-testnet.json").then((r) => (r.ok ? r.json() : null)),
-      fetch("/data/bsc-testnet-e2e-proof.json").then((r) => (r.ok ? r.json() : null)),
-      fetch("/data/hcu-telemetry.json").then((r) => (r.ok ? r.json() : null)),
-    ]);
-    state.deploy = depRes;
-    state.proof = proofRes;
-    state.hcu = hcuRes;
-  } catch (err) {
-    console.warn("Could not load static deployment artifacts:", err);
-  }
-
   renderProofsAndContracts();
 
   if (state.deploy) {
+    await verifyOnChainWiring();
     await refreshChainState();
-    await loadInspectedEpoch(state.currentEpochId);
+    if (state.currentEpochId > 0) {
+      await loadInspectedEpoch(state.currentEpochId);
+    }
     await loadSchedules();
     setInterval(updateCountdown, 1000);
     setInterval(refreshChainState, 15_000);
@@ -1438,15 +2075,15 @@ async function bootstrap() {
 
   if (window.ethereum) {
     try {
+      await readWalletChainId();
       const accs = await window.ethereum.request({ method: "eth_accounts" });
       if (accs?.[0]) {
         bindWalletAccount(accs[0]);
         await refreshWalletReadiness();
         await loadSchedules();
-        await loadInspectedEpoch(state.inspectedEpochId);
       }
     } catch {
-      // Ignore silent account check errors
+      // Ignore silent account restore errors
     }
   }
 }
