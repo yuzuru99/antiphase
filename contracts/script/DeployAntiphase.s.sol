@@ -15,16 +15,16 @@ interface IMintableERC20 is IERC20 {
 }
 
 /// @title DeployAntiphase
-/// @notice Deploys Antiphase v2.0 to BSC Testnet (Chain ID 97) wired to Zama's official cUSDCMock and Chainlink's
-///         live BNB/USD oracle (ownerless immutable <=1h freshness), binds Reserve once with a 24h withdraw timelock,
-///         seeds Reserve liquidity, and writes deployment JSON.
+/// @notice Deploys Antiphase v2.1 to BSC Testnet (Chain ID 97) wired to Zama's official cUSDCMock and Chainlink's
+///         live BNB/USD oracle (ownerless immutable <=1h freshness), binds Reserve once with an on-chain enforced 24h
+///         withdraw timelock, seeds Reserve liquidity, transfers or renounces admin ownership, and writes deployment JSON.
 contract DeployAntiphase is Script {
     // Verified live BSC Testnet (Chain ID 97) official infrastructure
     address public constant ZAMA_CUSDC_MOCK = 0xbD875FBC6048461f703691793049Da082CeF9e78;
     address public constant ZAMA_USDC_MOCK = 0xF468c93b4F9c5Fc72698d0674B7C5c61ceD124DC;
     address public constant CHAINLINK_BNB_USD = 0x2514895c72f50D8bd4B4F9b1110F0D6bD2c97526;
 
-    // Hardened v2.0 testnet parameters
+    // Hardened v2.1 testnet parameters
     uint32 public constant TESTNET_EPOCH_DURATION = 90;
     uint32 public constant MIN_ACTIVE_QUORUM = 2;
     uint64 public constant MIN_ACTIVE_BUY_USDC = 10_000_000; // $10 cUSDC minimum active commitment
@@ -37,20 +37,29 @@ contract DeployAntiphase is Script {
 
         uint256 deployerPk = vm.envUint("DEPLOYER_PK");
         address deployer = vm.addr(deployerPk);
+        address existingWbnb = vm.envOr("EXISTING_WBNB", address(0));
+        address existingCWbnb = vm.envOr("EXISTING_CWBNB", address(0));
+        address existingOracle = vm.envOr("EXISTING_ORACLE", address(0));
+        address ownerHandoff = vm.envOr("OWNER_ADDRESS", address(0));
+        bool renounceOwner = vm.envOr("RENOUNCE_OWNERSHIP", true);
 
-        console2.log("Deploying Antiphase v2.0 to chainId:", block.chainid);
+        console2.log("Deploying Antiphase v2.1 to chainId:", block.chainid);
         console2.log("Deployer:", deployer);
 
         vm.startBroadcast(deployerPk);
 
-        // 1. Deploy faucet-only WBNBMock + Canonical OZ ERC-7984 ConfidentialWBNB (6 decimals, rate = 1e12)
-        WBNBMock wbnb = new WBNBMock();
-        ConfidentialWBNB cWBNB = new ConfidentialWBNB(wbnb);
+        // 1. Reuse Sourcify-verified faucet-only WBNBMock + Canonical OZ ERC-7984 ConfidentialWBNB or deploy fresh
+        WBNBMock wbnb = existingWbnb != address(0) ? WBNBMock(existingWbnb) : new WBNBMock();
+        ConfidentialWBNB cWBNB = existingCWbnb != address(0)
+            ? ConfidentialWBNB(existingCWbnb)
+            : new ConfidentialWBNB(wbnb);
 
-        // 2. Deploy ownerless, immutable Chainlink BNB/USD Oracle (1h max staleness, zero fallback)
-        AntiphasePriceOracle oracle = new AntiphasePriceOracle(CHAINLINK_BNB_USD, ORACLE_MAX_STALENESS);
+        // 2. Reuse ownerless immutable Chainlink BNB/USD Oracle or deploy fresh
+        AntiphasePriceOracle oracle = existingOracle != address(0)
+            ? AntiphasePriceOracle(existingOracle)
+            : new AntiphasePriceOracle(CHAINLINK_BNB_USD, ORACLE_MAX_STALENESS);
 
-        // 3. Deploy AntiphaseReserve (24h withdraw timelock) & AntiphaseVault (immutable oracle & reserve)
+        // 3. Deploy AntiphaseReserve (enforced >=24h withdraw timelock + open-epoch gate) & AntiphaseVault (v2.1)
         AntiphaseReserve reserve = new AntiphaseReserve(ZAMA_CUSDC_MOCK, address(cWBNB), RESERVE_WITHDRAW_DELAY);
         AntiphaseVault vault = new AntiphaseVault(
             ZAMA_CUSDC_MOCK,
@@ -77,6 +86,15 @@ contract DeployAntiphase is Script {
         IERC7984ERC20Wrapper(ZAMA_CUSDC_MOCK).wrap(address(vault), 0);
         cWBNB.wrap(address(vault), 0);
 
+        // 6. Eliminate single-EOA centralization: hand off ownership to multisig (Ownable2Step) or renounce permanently
+        if (ownerHandoff != address(0) && ownerHandoff != deployer) {
+            vault.transferOwnership(ownerHandoff);
+            reserve.transferOwnership(ownerHandoff);
+        } else if (renounceOwner) {
+            vault.renounceOwnership();
+            reserve.renounceOwnership();
+        }
+
         vm.stopBroadcast();
 
         console2.log("WBNBMock:", address(wbnb));
@@ -84,6 +102,8 @@ contract DeployAntiphase is Script {
         console2.log("AntiphasePriceOracle:", address(oracle));
         console2.log("AntiphaseReserve:", address(reserve));
         console2.log("AntiphaseVault:", address(vault));
+        console2.log("Vault owner after deploy:", vault.owner());
+        console2.log("Reserve owner after deploy:", reserve.owner());
 
         string memory root = "deploy";
         vm.serializeUint(root, "chainId", block.chainid);
@@ -95,6 +115,8 @@ contract DeployAntiphase is Script {
         vm.serializeAddress(root, "chainlinkBnbUsd", CHAINLINK_BNB_USD);
         vm.serializeAddress(root, "oracle", address(oracle));
         vm.serializeAddress(root, "reserve", address(reserve));
+        vm.serializeAddress(root, "vaultOwner", vault.owner());
+        vm.serializeAddress(root, "reserveOwner", reserve.owner());
         string memory json = vm.serializeAddress(root, "vault", address(vault));
         vm.writeJson(json, "./deployments/bsc-testnet.json");
     }

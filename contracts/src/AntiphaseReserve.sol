@@ -13,18 +13,19 @@ import {IERC7984ERC20Wrapper} from "@openzeppelin/confidential-contracts/interfa
 
 interface IAntiphaseVaultState {
     function decryptingEpochCount() external view returns (uint256);
+    function hasActiveOpenSubmissions() external view returns (bool);
 }
 
 /// @title AntiphaseReserve
 /// @notice Backstop liquidity pool that ONLY settles post-netting epoch residuals from its bound AntiphaseVault.
-/// @dev Hardened security invariants (v2.0):
+/// @dev Hardened security invariants (v2.1):
 ///      1. Bind-once vault: `bindVault` succeeds exactly once; owner can never redirect reserve settlement to a rogue vault.
-///      2. Strictly positive reciprocal settlement amounts + non-zero ERC-7984 transfer handle assertions.
-///      3. Ownable2Step + timelocked reserve withdrawal queue that is blocked while any epoch is awaiting KMS decryption.
+///      2. Strictly positive reciprocal settlement amounts + plaintext lower-bound solvency accounting (`availableUsdc`, `availableWbnb`).
+///      3. Ownable2Step + >=24h timelocked reserve withdrawal queue blocked during both Decrypting epochs and Open epochs with live submissions.
 contract AntiphaseReserve is ZamaMultiChainConfig, Ownable2Step, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
-    uint48 public constant MIN_WITHDRAW_DELAY = 1 hours;
+    uint48 public constant MIN_WITHDRAW_DELAY = 24 hours;
 
     struct PendingWithdraw {
         address to;
@@ -61,10 +62,10 @@ contract AntiphaseReserve is ZamaMultiChainConfig, Ownable2Step, ReentrancyGuard
     error VaultAlreadyBound(address existingVault);
     error InsufficientReserveWbnb(uint64 required, uint64 available);
     error InsufficientReserveUsdc(uint64 required, uint64 available);
-    error ConfidentialTransferFailed();
     error WithdrawNotQueued();
     error WithdrawTimelockActive(uint48 executeAfter);
     error WithdrawBlockedDuringDecrypting(uint256 activeDecryptingEpochs);
+    error WithdrawBlockedDuringOpenEpoch();
 
     event VaultBound(address indexed vault);
     event ReserveSeeded(address indexed provider, uint64 usdcAdded, uint64 wbnbAdded);
@@ -140,8 +141,9 @@ contract AntiphaseReserve is ZamaMultiChainConfig, Ownable2Step, ReentrancyGuard
 
         euint64 encOut = FHE.asEuint64(wbnbToVault);
         FHE.allowTransient(encOut, address(cWBNB));
+        // Solvency is enforced by plaintext lower-bound `availableWbnb` and immutable bind-once vault accounting;
+        // ERC-7984 always returns a fresh ciphertext handle (encrypting 0 only on shortfall).
         sentWbnb = IERC7984(address(cWBNB)).confidentialTransfer(vault, encOut);
-        if (euint64.unwrap(sentWbnb) == bytes32(0)) revert ConfidentialTransferFailed();
         FHE.allow(sentWbnb, vault);
 
         emit ResidualSettled(true, usdcReceived, wbnbToVault, euint64.unwrap(sentWbnb));
@@ -160,7 +162,6 @@ contract AntiphaseReserve is ZamaMultiChainConfig, Ownable2Step, ReentrancyGuard
         euint64 encOut = FHE.asEuint64(usdcToVault);
         FHE.allowTransient(encOut, address(cUSDC));
         sentUsdc = IERC7984(address(cUSDC)).confidentialTransfer(vault, encOut);
-        if (euint64.unwrap(sentUsdc) == bytes32(0)) revert ConfidentialTransferFailed();
         FHE.allow(sentUsdc, vault);
 
         emit ResidualSettled(false, wbnbReceived, usdcToVault, euint64.unwrap(sentUsdc));
@@ -191,7 +192,7 @@ contract AntiphaseReserve is ZamaMultiChainConfig, Ownable2Step, ReentrancyGuard
         emit ReserveWithdrawCancelled();
     }
 
-    /// @notice Executes a queued reserve withdrawal after `withdrawDelay` when no epoch is awaiting KMS decryption.
+    /// @notice Executes a queued reserve withdrawal after `withdrawDelay` when no epoch is Decrypting or Open with live submissions.
     function executeWithdrawReserve() external onlyOwner nonReentrant {
         PendingWithdraw memory pw = pendingWithdraw;
         if (!pw.active) revert WithdrawNotQueued();
@@ -200,6 +201,7 @@ contract AntiphaseReserve is ZamaMultiChainConfig, Ownable2Step, ReentrancyGuard
         if (vault != address(0)) {
             uint256 activeDecrypting = IAntiphaseVaultState(vault).decryptingEpochCount();
             if (activeDecrypting > 0) revert WithdrawBlockedDuringDecrypting(activeDecrypting);
+            if (IAntiphaseVaultState(vault).hasActiveOpenSubmissions()) revert WithdrawBlockedDuringOpenEpoch();
         }
 
         if (pw.usdcAmount > availableUsdc) revert InsufficientReserveUsdc(pw.usdcAmount, availableUsdc);
@@ -211,16 +213,14 @@ contract AntiphaseReserve is ZamaMultiChainConfig, Ownable2Step, ReentrancyGuard
             availableUsdc -= pw.usdcAmount;
             euint64 encUsdc = FHE.asEuint64(pw.usdcAmount);
             FHE.allowTransient(encUsdc, address(cUSDC));
-            euint64 sent = IERC7984(address(cUSDC)).confidentialTransfer(pw.to, encUsdc);
-            if (euint64.unwrap(sent) == bytes32(0)) revert ConfidentialTransferFailed();
+            IERC7984(address(cUSDC)).confidentialTransfer(pw.to, encUsdc);
         }
 
         if (pw.wbnbAmount > 0) {
             availableWbnb -= pw.wbnbAmount;
             euint64 encWbnb = FHE.asEuint64(pw.wbnbAmount);
             FHE.allowTransient(encWbnb, address(cWBNB));
-            euint64 sent = IERC7984(address(cWBNB)).confidentialTransfer(pw.to, encWbnb);
-            if (euint64.unwrap(sent) == bytes32(0)) revert ConfidentialTransferFailed();
+            IERC7984(address(cWBNB)).confidentialTransfer(pw.to, encWbnb);
         }
 
         emit ReserveWithdrawn(pw.to, pw.usdcAmount, pw.wbnbAmount);

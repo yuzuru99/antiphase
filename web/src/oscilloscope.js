@@ -67,7 +67,7 @@ export function initOscilloscope() {
 
     const estPublicLoss = gross * 0.007;
     if (cmpPublicEl) {
-      cmpPublicEl.textContent = `Public AMM: ${fmtUsd(gross)} exposed (~$${estPublicLoss.toFixed(2)} MEV)`;
+      cmpPublicEl.textContent = `Public AMM: ${fmtUsd(gross)} exposed (~$${estPublicLoss.toFixed(2)} illustrative 70bps MEV)`;
     }
     if (cmpAntiEl) {
       cmpAntiEl.textContent =

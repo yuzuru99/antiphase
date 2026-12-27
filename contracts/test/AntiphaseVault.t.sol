@@ -81,7 +81,7 @@ contract AntiphaseVaultTest is TestFhevm {
     uint32 internal constant MIN_QUORUM = 2;
     uint64 internal constant MIN_ACTIVE_BUY_USDC = 10_000_000; // $10 cUSDC
     uint64 internal constant MIN_ACTIVE_SELL_WBNB = 20_000; // 0.02 cWBNB
-    uint48 internal constant RESERVE_WITHDRAW_DELAY = 1 hours;
+    uint48 internal constant RESERVE_WITHDRAW_DELAY = 24 hours;
 
     LocalUSDCMock internal usdc;
     LocalConfidentialUSDC internal cUSDC;
@@ -786,12 +786,18 @@ contract AntiphaseVaultTest is TestFhevm {
 
         // While oracle is fresh, abortEpochOnStaleOracle MUST revert
         vm.warp(block.timestamp + EPOCH_DURATION + 1);
-        feed.setPrice(INITIAL_BNB_PRICE_E8, block.timestamp);
+        uint256 closesPlusOne = block.timestamp;
+        feed.setPrice(INITIAL_BNB_PRICE_E8, closesPlusOne);
         vm.expectRevert(AntiphaseVault.OracleIsLive.selector);
         vault.abortEpochOnStaleOracle(1);
 
-        // Make Chainlink feed stale (> 1 hour) -> getPriceE6 & closeEpoch MUST revert (zero fallback!)
-        vm.warp(block.timestamp + 3601);
+        // Make Chainlink feed stale (> 1 hour old) while still inside MAX_CLOSE_GRACE (10m) window:
+        // Ensure `block.timestamp` is well above 3600 by setting feed updatedAt to `0` (or simulating old round).
+        // Wait 60s inside grace window and simulate a stale round updated > 1 hour prior.
+        vm.warp(closesPlusOne + 60);
+        // Set feed updatedAt to 1 (clearly > 1 hour stale when epoch opened at >= 1? Let's warp a fresh epoch at t=100_000 below too!)
+        // Wait: at initial block.timestamp=1, closesPlusOne+60 = 122, so we open Epoch 2 at t=100_000 first or set answer=0 (invalid round).
+        feed.setPrice(0, block.timestamp);
         vm.expectRevert();
         oracle.getPriceE6();
 
@@ -806,6 +812,20 @@ contract AntiphaseVaultTest is TestFhevm {
         vm.prank(alice);
         vault.claim(1);
         assertEq(decrypt(cUSDC.confidentialBalanceOf(alice), address(cUSDC), alicePk), 50_000_000_000);
+
+        // Also test >1h timestamp staleness inside MAX_CLOSE_GRACE on Epoch 2 at realistic timestamp
+        vm.warp(100_000);
+        feed.setPrice(INITIAL_BNB_PRICE_E8, 100_000);
+        vault.closeEpoch(2); // auto-aborts empty Epoch 2 and opens Epoch 3 at t=100_000 (closesAt=100_060)
+        _submitIntent(alice, 3, 463_430_000, 0);
+        _submitIntent(bob, 3, 0, 1_000_000);
+        // Feed updated at t=96_400 (> 3600s stale at t=100_061, which is inside MAX_CLOSE_GRACE!)
+        feed.setPrice(INITIAL_BNB_PRICE_E8, 96_400);
+        vm.warp(100_061);
+        vm.expectRevert();
+        vault.closeEpoch(3);
+        vault.abortEpochOnStaleOracle(3);
+        assertEq(vault.currentEpochId(), 4, "epoch 3 rotated cleanly on >1h stale feed inside grace window");
     }
 
     // -------------------------------------------------------------------------
@@ -997,5 +1017,169 @@ contract AntiphaseVaultTest is TestFhevm {
         assertEq(decrypt(cWBNB.confidentialBalanceOf(alice), address(cWBNB), alicePk), 100_000_000 + expAliceWbnb);
         assertEq(decrypt(cUSDC.confidentialBalanceOf(bob), address(cUSDC), bobPk), 50_000_000_000 + expBobUsdc);
         assertEq(decrypt(cWBNB.confidentialBalanceOf(charlie), address(cWBNB), charliePk), 20_000_000 + expCharlieWbnb);
+    }
+
+    // -------------------------------------------------------------------------
+    // 18. Audit v2 H-1: Bounded epochDuration & 24h Timelocked Parameter Queue
+    // -------------------------------------------------------------------------
+    function test_AuditV2_H1_BoundedEpochDurationAndTimelock() public {
+        // Reject uint32.max (136y lock) and millisecond typos (86_400_000) in queueVaultParameters
+        vm.expectRevert(AntiphaseVault.InvalidConfig.selector);
+        vault.queueVaultParameters(type(uint32).max, 2, MIN_ACTIVE_BUY_USDC, MIN_ACTIVE_SELL_WBNB);
+
+        vm.expectRevert(AntiphaseVault.InvalidConfig.selector);
+        vault.queueVaultParameters(86_400_000, 2, MIN_ACTIVE_BUY_USDC, MIN_ACTIVE_SELL_WBNB);
+
+        // Reject unbounded duration in constructor too
+        vm.expectRevert(AntiphaseVault.InvalidConfig.selector);
+        new AntiphaseVault(
+            address(cUSDC),
+            address(cWBNB),
+            address(oracle),
+            address(reserve),
+            uint32(8 days),
+            2,
+            MIN_ACTIVE_BUY_USDC,
+            MIN_ACTIVE_SELL_WBNB
+        );
+
+        // Valid bounded change must respect 24-hour timelock
+        vault.queueVaultParameters(120, 3, 20_000_000, 40_000);
+        vm.expectRevert();
+        vault.executeVaultParameters();
+
+        vm.warp(block.timestamp + 24 hours);
+        vault.executeVaultParameters();
+        assertEq(vault.epochDuration(), 120);
+        assertEq(vault.minActiveQuorum(), 3);
+    }
+
+    // -------------------------------------------------------------------------
+    // 19. Audit v2 M-1: Late closeEpoch Past MAX_CLOSE_GRACE Auto-Aborts (No 2h Price Cherry-Pick)
+    // -------------------------------------------------------------------------
+    function test_AuditV2_M1_LateClosePastGraceWindowAutoAborts() public {
+        _submitIntent(alice, 1, 463_430_000, 0);
+        _submitIntent(bob, 1, 0, 1_000_000);
+
+        // Warp 2 hours past closesAt and move feed to $600 -> MUST auto-abort (not settle at $600!)
+        vm.warp(block.timestamp + EPOCH_DURATION + 2 hours);
+        feed.setPrice(60_000_000_000, block.timestamp);
+
+        vault.closeEpoch(1);
+        (AntiphaseVault.EpochStatus st,,,, uint64 clearPrice,,,,,,,) = vault.getEpochSummary(1);
+        assertEq(uint8(st), uint8(AntiphaseVault.EpochStatus.Aborted), "late close past grace must auto-abort");
+        assertEq(clearPrice, 0, "aborted late epoch must never record manipulated price");
+        assertEq(vault.currentEpochId(), 2, "must still rotate cleanly to Epoch 2");
+
+        // 100% encrypted refund claimable by Alice & Bob
+        vm.prank(alice);
+        vault.claim(1);
+        vm.prank(bob);
+        vault.claim(1);
+        assertEq(decrypt(cUSDC.confidentialBalanceOf(alice), address(cUSDC), alicePk), 50_000_000_000);
+        assertEq(decrypt(cWBNB.confidentialBalanceOf(bob), address(cWBNB), bobPk), 100_000_000);
+    }
+
+    // -------------------------------------------------------------------------
+    // 20. Audit v2 M-2: On-Chain $10 / 0.02 cWBNB Minimum Active Floor Enforced
+    // -------------------------------------------------------------------------
+    function test_AuditV2_M2_OnChainTenDollarFloorEnforced() public {
+        vm.expectRevert(AntiphaseVault.InvalidConfig.selector);
+        new AntiphaseVault(
+            address(cUSDC),
+            address(cWBNB),
+            address(oracle),
+            address(reserve),
+            EPOCH_DURATION,
+            2,
+            1_000_000, // $1 rejected
+            MIN_ACTIVE_SELL_WBNB
+        );
+
+        vm.expectRevert(AntiphaseVault.InvalidConfig.selector);
+        vault.queueVaultParameters(EPOCH_DURATION, 2, MIN_ACTIVE_BUY_USDC, 2_000); // 0.002 WBNB rejected
+    }
+
+    // -------------------------------------------------------------------------
+    // 21. Audit v2 M-3: Bounded Quorum & Reserve Withdraw Blocked During Open Epoch Submissions
+    // -------------------------------------------------------------------------
+    function test_AuditV2_M3_BoundedQuorumAndReserveOpenEpochGate() public {
+        // Quorum > MAX_ALLOWED_QUORUM (16) rejected
+        vm.expectRevert(AntiphaseVault.InvalidConfig.selector);
+        vault.queueVaultParameters(EPOCH_DURATION, 1000, MIN_ACTIVE_BUY_USDC, MIN_ACTIVE_SELL_WBNB);
+
+        // Reserve constructor rejects < 24h withdrawDelay
+        vm.expectRevert(abi.encodeWithSelector(AntiphaseReserve.InvalidWithdrawDelay.selector, 1 hours, 24 hours));
+        new AntiphaseReserve(address(cUSDC), address(cWBNB), 1 hours);
+
+        // Queue reserve withdraw, wait out 24h timelock, then have Alice submit into active Open epoch
+        reserve.queueWithdrawReserve(address(this), 1_000_000, 0);
+        vm.warp(block.timestamp + 24 hours + 1);
+        // Rotate Epoch 1 (empty) -> Epoch 2 opens fresh at current timestamp
+        vault.closeEpoch(1);
+        _submitIntent(alice, 2, 463_430_000, 0);
+
+        // Even though decryptingEpochCount == 0, Epoch 2 is Open with live submissions -> MUST revert!
+        assertTrue(vault.hasActiveOpenSubmissions());
+        vm.expectRevert(AntiphaseReserve.WithdrawBlockedDuringOpenEpoch.selector);
+        reserve.executeWithdrawReserve();
+    }
+
+    // -------------------------------------------------------------------------
+    // 22. Audit v2 L-5: Versioned Auditor Access Tracks Stale Grants Automatically
+    // -------------------------------------------------------------------------
+    function test_AuditV2_L5_VersionedAuditAccessTracksStaleness() public {
+        _submitIntent(alice, 1, 200_000_000, 0);
+        assertFalse(vault.isAuditAccessCurrent(1, alice, auditor));
+
+        vm.prank(alice);
+        vault.grantAuditAccess(1, auditor);
+        assertTrue(vault.isAuditAccessCurrent(1, alice, auditor));
+
+        // Second submission creates new handle -> isAuditAccessCurrent flips FALSE immediately!
+        _submitIntent(alice, 1, 263_430_000, 0);
+        assertFalse(vault.isAuditAccessCurrent(1, alice, auditor));
+
+        // Re-grant restores current status
+        vm.prank(alice);
+        vault.grantAuditAccess(1, auditor);
+        assertTrue(vault.isAuditAccessCurrent(1, alice, auditor));
+
+        // After claim(), new claimed handles exist -> flips FALSE until refreshed!
+        _submitIntent(bob, 1, 0, 1_000_000);
+        _closeAndFinalizeEpoch(1);
+        vm.prank(alice);
+        vault.claim(1);
+        assertFalse(vault.isAuditAccessCurrent(1, alice, auditor));
+
+        vm.prank(alice);
+        vault.grantAuditAccess(1, auditor);
+        assertTrue(vault.isAuditAccessCurrent(1, alice, auditor));
+    }
+
+    // -------------------------------------------------------------------------
+    // 23. Audit v2 M-4: Renouncing Ownership Makes Vault & Reserve Permanently Immutable
+    // -------------------------------------------------------------------------
+    function test_AuditV2_M4_RenounceOwnershipMakesProtocolImmutable() public {
+        vault.renounceOwnership();
+        reserve.renounceOwnership();
+
+        assertEq(vault.owner(), address(0));
+        assertEq(reserve.owner(), address(0));
+
+        // Admin parameter & reserve withdraw calls permanently revert
+        vm.expectRevert();
+        vault.queueVaultParameters(120, 2, MIN_ACTIVE_BUY_USDC, MIN_ACTIVE_SELL_WBNB);
+
+        vm.expectRevert();
+        reserve.queueWithdrawReserve(address(this), 1_000_000, 0);
+
+        // Permissionless trading & settlement continues working normally
+        _submitIntent(alice, 1, 463_430_000, 0);
+        _submitIntent(bob, 1, 0, 1_000_000);
+        (bool q, uint64 nw, uint64 nu,,) = _closeAndFinalizeEpoch(1);
+        assertTrue(q);
+        assertEq(nw, 0);
+        assertEq(nu, 0);
     }
 }

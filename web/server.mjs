@@ -27,7 +27,7 @@ const CSP = [
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' https://fonts.gstatic.com",
   "img-src 'self' data:",
-  "connect-src 'self' https://*.bnbchain.org https://*.publicnode.com https://*.zama.org https://*.zama.ai https://testnet.bscscan.com https://repo.sourcify.dev",
+  "connect-src 'self' https://*.bnbchain.org https://data-seed-prebsc-1-s1.bnbchain.org:8545 https://*.publicnode.com https://*.zama.org https://*.zama.ai https://testnet.bscscan.com https://repo.sourcify.dev",
   "frame-ancestors 'none'",
   "base-uri 'self'",
   "object-src 'none'",

@@ -1064,6 +1064,17 @@ body {
   font-size: 10px;
 }
 
+.sched-decrypted-slot {
+  margin-top: 2px;
+  padding: 6px 8px;
+  background: var(--surface-1);
+  border: 1px solid var(--sell-border);
+  border-radius: 2px;
+  font-size: 10px;
+  color: var(--sell-bright);
+  word-break: break-word;
+}
+
 .sched-empty {
   padding: 14px 12px;
   background: var(--surface-0);

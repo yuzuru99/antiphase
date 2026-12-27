@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Antiphase v2.0 — Confidential FHE CoW Batch TWAP Vault on BNB Chain</title>
+    <title>Antiphase v2.1 — Confidential FHE CoW Batch TWAP Vault on BNB Chain</title>
     <meta
       name="description"
       content="Antiphase cancels opposing encrypted BUY and SELL TWAP/DCA order flows inside Zama FHEVM on BNB Smart Chain before touching public liquidity."
@@ -187,7 +187,7 @@
                 ENCRYPT &amp; SUBMIT TO EPOCH #—
               </button>
               <p id="quorum-hint" class="well-hint mono">
-                Strict deadline: submissions close at closesAt. Clearing uses the live Chainlink price at closeEpoch (no slippage bound). Below quorum = 100% encrypted refund.
+                Strict deadline: submissions close at closesAt. Clearing uses live Chainlink price within 10m close grace (auto-aborts past grace; no per-user slippage bound). Below quorum = 100% encrypted refund.
               </p>
             </div>
 
@@ -202,7 +202,7 @@
                 <table class="sc-table mono">
                   <thead>
                     <tr>
-                      <th>METRIC (EP #2)</th>
+                      <th>METRIC (EP #4)</th>
                       <th>BUY</th>
                       <th>SELL</th>
                       <th>DECOY</th>
@@ -220,7 +220,7 @@
               <!-- Interactive FHE Interior Illustration -->
               <div class="fhe-probe">
                 <div class="probe-head mono">
-                  <span>ILLUSTRATIVE CIPHERTEXT INTERIOR (EP #2)</span>
+                  <span>ILLUSTRATIVE CIPHERTEXT INTERIOR (EP #4)</span>
                   <div class="probe-tabs" role="group" aria-label="Select order type to inspect inside FHE">
                     <button class="probe-btn active" data-lens="buy" type="button">BUY</button>
                     <button class="probe-btn" data-lens="sell" type="button">SELL</button>
@@ -329,9 +329,9 @@
                 <span class="panel-sub-inline mono">Direct on-chain state, KMS settlement &amp; timeout escape hatches (Chain 97)</span>
               </div>
               <div class="inspector-controls mono">
-                <button class="dsp-chip" data-jump-ep="2" type="button">EP #2 &middot; 100% COW</button>
-                <button class="dsp-chip" data-jump-ep="4" type="button">EP #4 &middot; PARTIAL</button>
-                <button class="dsp-chip" data-jump-ep="6" type="button">EP #6 &middot; DUST SYBIL</button>
+                <button class="dsp-chip" data-jump-ep="4" type="button">EP #4 &middot; 100% COW</button>
+                <button class="dsp-chip" data-jump-ep="6" type="button">EP #6 &middot; PARTIAL</button>
+                <button class="dsp-chip" data-jump-ep="8" type="button">EP #8 &middot; DUST SYBIL</button>
                 <button id="btn-load-current" class="dsp-chip active" type="button">CURRENT</button>
                 <div class="ep-input-group">
                   <span>#</span>
@@ -373,7 +373,7 @@
           <div class="dsp-panel">
             <div class="dsp-panel-head">
               <div>
-                <span class="panel-kicker mono">RECORDED BSC TESTNET VERIFICATION ARTIFACT (v2.0)</span>
+                <span class="panel-kicker mono">RECORDED BSC TESTNET VERIFICATION ARTIFACT (v2.1)</span>
                 <p class="panel-desc">
                   Multi-wallet transactions executed on BSC Testnet (Chain ID 97) with live Zama KMS threshold
                   decryption and live Chainlink BNB/USD pricing (&le;1h freshness, zero fallback).
@@ -477,10 +477,11 @@
           <div class="dsp-panel">
             <div class="dsp-panel-head">
               <div>
-                <span class="panel-kicker mono">VERIFIED BSC TESTNET CONTRACTS (CHAIN ID 97 &middot; v2.0)</span>
+                <span class="panel-kicker mono">VERIFIED BSC TESTNET CONTRACTS (CHAIN ID 97 &middot; v2.1)</span>
                 <p class="panel-desc">
-                  Built with <code>ZamaMultiChainConfig</code> (zero hardcoded coprocessor addresses). On-chain wiring
-                  between Vault, immutable Oracle, and bind-once Reserve is verified automatically at load time.
+                  Built with <code>ZamaMultiChainConfig</code> (zero hardcoded coprocessor addresses). Pinned release
+                  addresses, wrapper underlyings, Chainlink feed, and immutable wiring are verified on-chain at one block
+                  before enabling writes.
                 </p>
               </div>
               <span id="wiring-verified-badge" class="dsp-tag tag-warn mono">VERIFYING ON-CHAIN WIRING…</span>
@@ -491,8 +492,8 @@
           <div class="dsp-panel mt-16">
             <div class="dsp-panel-head">
               <div>
-                <span class="panel-kicker mono">THREAT MODEL &amp; v2.0 AUDIT-HARDENED GUARANTEES</span>
-                <p class="panel-desc">Every attack surface verified across 18 Foundry test functions (128 fuzz runs) + live Chain 97.</p>
+                <span class="panel-kicker mono">THREAT MODEL &amp; v2.1 AUDIT-HARDENED GUARANTEES</span>
+                <p class="panel-desc">Verified across 24 Foundry test functions (128 fuzz runs) + live BSC Testnet Chain 97.</p>
               </div>
             </div>
             <div class="threat-grid">
@@ -500,34 +501,35 @@
                 <div class="threat-title mono">01 // CONSTANT-PATH PRIVACY &amp; SIDE-INDEPENDENT PREFLIGHT</div>
                 <p>
                   Both browser preflight and on-chain <code>submitIntent</code>/<code>claim</code> operate uniformly on
-                  both <code>cUSDC</code> and <code>cWBNB</code> across BUY, SELL, and DECOY. Measured live on Chain 97
+                  both <code>cUSDC</code> and <code>cWBNB</code> across BUY, SELL, and DECOY. Recorded live on Chain 97
                   with exact <code>0</code> claim gas/log diff and <code>0</code> HCU variance.
                 </p>
               </div>
               <div class="threat-card">
-                <div class="threat-title mono">02 // STRICT DEADLINES &amp; MINIMUM-NOTIONAL QUORUM</div>
+                <div class="threat-title mono">02 // STRICT DEADLINES, 10M CLOSE GRACE &amp; $10 FLOOR</div>
                 <p>
-                  <code>submitIntent</code> and <code>executeScheduleSlice</code> revert once <code>block.timestamp &ge; closesAt</code>.
-                  Encrypted quorum requires <code>&ge; 2</code> distinct wallets each committing <code>&ge; $10 cUSDC</code>
-                  or <code>0.02 cWBNB</code>, defeating 1-micro-unit dust &amp; decoy Sybil unmasking.
+                  <code>submitIntent</code> and <code>executeScheduleSlice</code> revert once <code>block.timestamp &ge; closesAt</code>;
+                  <code>closeEpoch</code> auto-aborts for 100% refunds past a <code>10m</code> close grace. Encrypted
+                  quorum enforces an on-chain <code>&ge; $10 cUSDC</code> or <code>0.02 cWBNB</code> anti-dust floor across
+                  <code>&ge; 2</code> distinct wallets.
                 </p>
               </div>
               <div class="threat-card">
-                <div class="threat-title mono">03 // OWNERLESS IMMUTABLE ORACLE &amp; BIND-ONCE TIMELOCKED RESERVE</div>
+                <div class="threat-title mono">03 // OWNERLESS IMMUTABLE DEPLOYMENT &amp; BOUNDED TIMELOCKS</div>
                 <p>
-                  <code>AntiphasePriceOracle</code> is ownerless and immutable with strict <code>&le; 1h</code> Chainlink
-                  freshness and zero fallback price. <code>AntiphaseVault</code> binds immutable oracle/reserve;
-                  <code>AntiphaseReserve</code> binds its vault once and enforces a 24h withdrawal timelock blocked during
-                  <code>Decrypting</code> epochs.
+                  <code>AntiphasePriceOracle</code> is ownerless with strict <code>&le; 1h</code> Chainlink freshness and
+                  zero fallback. <code>AntiphaseVault</code> enforces bounded <code>24h</code>-timelocked parameters;
+                  <code>AntiphaseReserve</code> enforces a <code>24h</code> withdraw delay blocked during both
+                  <code>Decrypting</code> and active <code>Open</code> epochs — and ownership is renounced (<code>0x0</code>) on Testnet.
                 </p>
               </div>
               <div class="threat-card">
-                <div class="threat-title mono">04 // PERMISSIONLESS LIVENESS ESCAPE HATCHES &amp; OVERFLOW CLAMPS</div>
+                <div class="threat-title mono">04 // PERMISSIONLESS ESCAPE HATCHES &amp; VERSIONED AUDIT ACL</div>
                 <p>
                   If KMS stalls past <code>1h</code> (<code>abortStaleEpoch</code>) or Chainlink goes stale past
-                  <code>1h</code> (<code>abortEpochOnStaleOracle</code>), any wallet can permissionlessly rotate the
-                  epoch and unlock 100% encrypted refunds. <code>createSchedule</code> clamps slices prior to
-                  <code>FHE.mul</code> to prevent 64-bit wraparound.
+                  <code>1h</code> (<code>abortEpochOnStaleOracle</code>), anyone can rotate the epoch for 100% encrypted
+                  refunds. <code>isAuditAccessCurrent</code> tracks handle versions so auditors see immediately if a
+                  later slice or claim requires refreshing ACL.
                 </p>
               </div>
             </div>
@@ -537,7 +539,7 @@
 
       <footer class="footer">
         <div class="footer-inner mono">
-          <span>ANTIPHASE PROTOCOL v2.0 &middot; BNB PRIVACY HACKATHON (ZAMA CONFIDENTIAL ONCHAIN FINANCE)</span>
+          <span>ANTIPHASE PROTOCOL v2.1 &middot; BNB PRIVACY HACKATHON (ZAMA CONFIDENTIAL ONCHAIN FINANCE)</span>
           <span>
             <a href="https://github.com/yuzuru99/antiphase" target="_blank" rel="noopener noreferrer">GITHUB</a>
             &middot; BSC TESTNET (CHAIN 97) &middot; MIT
