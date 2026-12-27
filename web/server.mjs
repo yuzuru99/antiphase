@@ -1,6 +1,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -20,6 +21,57 @@ const MIME = {
   ".txt": "text/plain; charset=utf-8",
 };
 
+const COMPRESSIBLE_EXTS = new Set([".html", ".js", ".mjs", ".css", ".json", ".svg", ".wasm", ".txt"]);
+const MIN_COMPRESS_BYTES = 1024;
+const assetCache = new Map();
+
+function pickEncoding(acceptEncodingHeader) {
+  const raw = String(acceptEncodingHeader || "");
+  let brQ = 0;
+  let gzipQ = 0;
+  for (const part of raw.split(",")) {
+    const [encRaw, ...params] = part.trim().toLowerCase().split(";");
+    if (encRaw !== "br" && encRaw !== "gzip") continue;
+    let q = 1;
+    for (const p of params) {
+      const m = p.trim().match(/^q=([0-9.]+)$/);
+      if (m) q = Number.parseFloat(m[1]);
+    }
+    if (!Number.isFinite(q) || q <= 0) continue;
+    if (encRaw === "br" && q > brQ) brQ = q;
+    if (encRaw === "gzip" && q > gzipQ) gzipQ = q;
+  }
+  if (brQ > 0 && brQ >= gzipQ) return "br";
+  if (gzipQ > 0) return "gzip";
+  return null;
+}
+
+function getCachedAsset(filePath, ext, encoding) {
+  let entry = assetCache.get(filePath);
+  if (!entry) {
+    entry = { raw: fs.readFileSync(filePath), br: null, gzip: null };
+    assetCache.set(filePath, entry);
+  }
+  if (!COMPRESSIBLE_EXTS.has(ext) || entry.raw.length < MIN_COMPRESS_BYTES || !encoding) {
+    return { body: entry.raw, encoding: null };
+  }
+  if (encoding === "br") {
+    if (!entry.br) {
+      entry.br = zlib.brotliCompressSync(entry.raw, {
+        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+      });
+    }
+    return { body: entry.br, encoding: "br" };
+  }
+  if (encoding === "gzip") {
+    if (!entry.gzip) {
+      entry.gzip = zlib.gzipSync(entry.raw, { level: 6 });
+    }
+    return { body: entry.gzip, encoding: "gzip" };
+  }
+  return { body: entry.raw, encoding: null };
+}
+
 // The Zama SDK downloads the FHE public key and CRS from this bucket (see relayer.testnet.zama.org/v2/keyurl).
 // Without it every browser encryption fails. `data:` is only used by the SDK to feature-detect fetch(data:).
 const ZAMA_KEY_BUCKET = "https://zama-mpc-testnet-public-efd88e2b.s3.eu-west-1.amazonaws.com";
@@ -31,7 +83,7 @@ const CSP = [
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' https://fonts.gstatic.com",
   "img-src 'self' data:",
-  `connect-src 'self' data: https://*.bnbchain.org https://data-seed-prebsc-1-s1.bnbchain.org:8545 https://*.publicnode.com https://*.zama.org https://*.zama.ai ${ZAMA_KEY_BUCKET} https://testnet.bscscan.com https://repo.sourcify.dev`,
+  `connect-src 'self' data: https://*.bnbchain.org https://data-seed-prebsc-1-s1.bnbchain.org:8545 https://data-seed-prebsc-2-s1.bnbchain.org:8545 https://*.publicnode.com https://*.zama.org https://*.zama.ai ${ZAMA_KEY_BUCKET} https://testnet.bscscan.com https://repo.sourcify.dev`,
   "frame-ancestors 'none'",
   "base-uri 'self'",
   "object-src 'none'",
@@ -118,23 +170,30 @@ const server = http.createServer((req, res) => {
       ? "no-cache"
       : "public, max-age=31536000, immutable";
 
-  const stream = fs.createReadStream(filePath);
-  stream.on("open", () => {
-    res.writeHead(200, {
+  try {
+    const preferred = COMPRESSIBLE_EXTS.has(ext) ? pickEncoding(req.headers["accept-encoding"]) : null;
+    const { body, encoding } = getCachedAsset(filePath, ext, preferred);
+    const headers = {
       ...BASE_HEADERS,
       "Content-Type": contentType,
       "Cache-Control": cacheControl,
-    });
+      "Content-Length": String(body.length),
+    };
+    if (COMPRESSIBLE_EXTS.has(ext)) {
+      headers["Vary"] = "Accept-Encoding";
+    }
+    if (encoding) {
+      headers["Content-Encoding"] = encoding;
+    }
+    res.writeHead(200, headers);
     if (req.method === "HEAD") {
-      stream.destroy();
       res.end();
     } else {
-      stream.pipe(res);
+      res.end(body);
     }
-  });
-  stream.on("error", () => {
+  } catch {
     sendError(res, 500, "Internal Server Error");
-  });
+  }
 });
 
 server.listen(PORT, "0.0.0.0", () => {

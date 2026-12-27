@@ -7,15 +7,12 @@ import {
   parseEther,
 } from "viem";
 import { bscTestnet as viemBscTestnet } from "viem/chains";
-import { ZamaSDK, memoryStorage } from "@zama-fhe/sdk";
-import { createConfig } from "@zama-fhe/sdk/viem";
-import { bscTestnet as zamaBscTestnet } from "@zama-fhe/sdk/chains";
-import { web as zamaWebRelayer } from "@zama-fhe/sdk/web";
 import {
   BSC_TESTNET_CHAIN_ID,
   BSC_TESTNET_HEX,
   BSC_TESTNET_RPC,
   BSC_TESTNET_BACKUP_RPC,
+  BSC_TESTNET_BACKUP_RPC_2,
   BSCSCAN_BASE,
   SOURCIFY_REPO_BASE,
   PINNED_RELEASE,
@@ -53,10 +50,15 @@ const state = {
   hcu: null,
   publicClient: createPublicClient({
     chain: viemBscTestnet,
-    transport: fallback([
-      http(BSC_TESTNET_RPC, { retryCount: 2, retryDelay: 600 }),
-      http(BSC_TESTNET_BACKUP_RPC, { retryCount: 2, retryDelay: 600 }),
-    ]),
+    batch: { multicall: { wait: 16 } },
+    transport: fallback(
+      [
+        http(BSC_TESTNET_RPC, { batch: { wait: 16 }, timeout: 3_500, retryCount: 0 }),
+        http(BSC_TESTNET_BACKUP_RPC, { batch: { wait: 16 }, timeout: 3_500, retryCount: 0 }),
+        http(BSC_TESTNET_BACKUP_RPC_2, { batch: { wait: 16 }, timeout: 4_500, retryCount: 1, retryDelay: 250 }),
+      ],
+      { retryCount: 1, retryDelay: 200 }
+    ),
   }),
   walletClient: null,
   account: null,
@@ -228,15 +230,47 @@ function switchTab(tabName) {
   });
 }
 
-function getZamaSdk() {
+let zamaSdkModulesPromise = null;
+
+function loadZamaSdkModules() {
+  if (!zamaSdkModulesPromise) {
+    zamaSdkModulesPromise = Promise.all([
+      import("@zama-fhe/sdk"),
+      import("@zama-fhe/sdk/viem"),
+      import("@zama-fhe/sdk/chains"),
+      import("@zama-fhe/sdk/web"),
+    ])
+      .then(([core, viemMod, chainsMod, webMod]) => ({
+        ZamaSDK: core.ZamaSDK,
+        memoryStorage: core.memoryStorage,
+        createConfig: viemMod.createConfig,
+        zamaBscTestnet: chainsMod.bscTestnet,
+        zamaWebRelayer: webMod.web,
+      }))
+      .catch((err) => {
+        zamaSdkModulesPromise = null;
+        throw err;
+      });
+  }
+  return zamaSdkModulesPromise;
+}
+
+async function getZamaSdk() {
   if (!state.walletClient || !state.account) {
     throw new Error("Connect a BSC Testnet wallet first.");
   }
   if (!state.zamaSdk) {
+    const reqAcct = state.account;
+    const reqGen = state.accountGen;
+    const reqWalletClient = state.walletClient;
+    const { ZamaSDK, memoryStorage, createConfig, zamaBscTestnet, zamaWebRelayer } = await loadZamaSdkModules();
+    if (!state.account || !eqAddr(state.account, reqAcct) || state.accountGen !== reqGen) {
+      throw new Error("Active wallet changed while loading FHE SDK; please retry.");
+    }
     const cfg = createConfig({
       chains: [zamaBscTestnet],
       publicClient: state.publicClient,
-      walletClient: state.walletClient,
+      walletClient: reqWalletClient,
       relayers: {
         [zamaBscTestnet.id]: zamaWebRelayer({
           offloadWorker: "/encrypt.worker.js",
@@ -334,9 +368,11 @@ async function connectWallet() {
     const nextAcc = accounts?.[0];
     if (!nextAcc) return;
     bindWalletAccount(nextAcc);
-    await refreshWalletReadiness();
-    await loadInspectedEpoch(state.inspectedEpochId, { quiet: true });
-    await loadSchedules();
+    await Promise.all([
+      refreshWalletReadiness(),
+      loadInspectedEpoch(state.inspectedEpochId, { quiet: true }),
+      loadSchedules(),
+    ]);
     setBanner(["Wallet connected on BSC Testnet (Chain 97): ", { mono: shortHex(nextAcc, 10, 8) }], "ok", state.accountGen);
   } catch (err) {
     setBanner(`Wallet connection error: ${err?.shortMessage || err?.message || "unknown error"}`, "err", state.accountGen);
@@ -356,6 +392,10 @@ function bindWalletAccount(addr) {
         transport: custom(window.ethereum),
       })
     : null;
+  if (normalized) {
+    // Preload Zama FHE SDK chunk in background only once a wallet is connected
+    loadZamaSdkModules().catch(() => {});
+  }
 
   // Immediately clear any previously decrypted plaintext receipts & status banners on identity switch (Web M-01, L-02)
   clearReceiptOutput();
@@ -498,7 +538,7 @@ async function checkOperatorsAndUniformBalances(snap) {
   let balWbnb = 0n;
   if (decryptItems.length > 0) {
     setBanner("Running side-independent balance preflight (both tokens decrypted uniformly; no gas)…", "info", snap.accountGen);
-    const sdk = getZamaSdk();
+    const sdk = await getZamaSdk();
     await sdk.permits.grantPermit([PINNED_RELEASE.cUSDC, PINNED_RELEASE.cWBNB]);
     const vals = await sdk.decryption.decryptValues(decryptItems);
     if (!isZeroHandle(hUsdc) && vals[hUsdc] !== undefined) balUsdc = BigInt(vals[hUsdc]);
@@ -884,7 +924,7 @@ async function handleSubmitIntent() {
     }
 
     setBanner("Generating FHE ciphertexts & ZKPoK in browser via Zama SDK…", "info", snap.accountGen);
-    const sdk = getZamaSdk();
+    const sdk = await getZamaSdk();
     const { encryptedValues, inputProof } = await sdk.encrypt({
       values: [
         { value: snap.buySlice, type: "euint64" },
@@ -1004,7 +1044,7 @@ async function handleFinalizeEpoch() {
 
     setBanner("Requesting threshold public decryption proof from Zama Testnet KMS relayer…", "info", acctGen);
     const t0 = Date.now();
-    const sdk = getZamaSdk();
+    const sdk = await getZamaSdk();
     const { clearValues, abiEncodedClearValues, decryptionProof } = await sdk.decryption.decryptPublicValues([...handles]);
     const ms = Date.now() - t0;
 
@@ -1242,7 +1282,7 @@ async function handleUserDecrypt() {
   setBusy(true);
   try {
     setBanner("Sign EIP-712 permit in your wallet to decrypt authorized handles via Zama KMS…", "info", reqAcctGen);
-    const sdk = getZamaSdk();
+    const sdk = await getZamaSdk();
     const items = [
       { encryptedValue: h.hBuy, contractAddress: PINNED_RELEASE.vault },
       { encryptedValue: h.hSell, contractAddress: PINNED_RELEASE.vault },
@@ -1405,7 +1445,6 @@ function clearEpochInspectorDisplay(label = "Loading…") {
 }
 
 async function loadInspectedEpoch(epochId, { quiet = false } = {}) {
-  if (!state.deploy) return;
   const seq = ++state.epochLoadSeq;
   const parsed = Math.max(1, Math.floor(Number(epochId) || 1));
   const reqAcct = state.account;
@@ -1607,7 +1646,7 @@ function escrowKey(h) {
 
 async function loadSchedules() {
   const wrap = $("schedules-list");
-  if (!wrap || !state.deploy) return;
+  if (!wrap) return;
   const seq = ++state.schedSeq;
   state.schedKey = scheduleEpochKey();
   state.schedFailed = false;
@@ -1693,7 +1732,7 @@ async function loadSchedules() {
         setBusy(true);
         try {
           setBanner(`Decrypting Schedule #${sid} slice & remaining escrow handles via EIP-712…`, "info", acctGen);
-          const sdk = getZamaSdk();
+          const sdk = await getZamaSdk();
           const items = [
             { encryptedValue: h.sliceBuyUsdc, contractAddress: PINNED_RELEASE.vault },
             { encryptedValue: h.sliceSellWbnb, contractAddress: PINNED_RELEASE.vault },
@@ -1821,10 +1860,12 @@ async function verifyOnChainWiring() {
   }
 
   try {
-    const rpcChainId = await state.publicClient.getChainId();
+    const [rpcChainId, blk] = await Promise.all([
+      state.publicClient.getChainId(),
+      state.publicClient.getBlockNumber(),
+    ]);
     if (rpcChainId !== PINNED_RELEASE.chainId) throw new Error(`RPC chainId ${rpcChainId} != 97`);
 
-    const blk = await state.publicClient.getBlockNumber();
     const [vUsdc, vWbnb, vOracle, vReserve, rVault, cUsdcUnd, cWbnbUnd, oFeed, vOwner, rOwner] = await Promise.all([
       state.publicClient.readContract({ address: PINNED_RELEASE.vault, abi: VAULT_ABI, functionName: "cUSDC", blockNumber: blk }),
       state.publicClient.readContract({ address: PINNED_RELEASE.vault, abi: VAULT_ABI, functionName: "cWBNB", blockNumber: blk }),
@@ -1878,7 +1919,6 @@ async function verifyOnChainWiring() {
 }
 
 async function refreshChainState() {
-  if (!state.deploy) return;
   try {
     // Fetch complete chain & active-epoch snapshot BEFORE committing any state fields (closes Web L-01, L-09)
     const [latestBlock, oracleTry, currId, availUsdc, availWbnb] = await Promise.all([
@@ -2413,12 +2453,17 @@ function wireEvents() {
   $("btn-load-epoch")?.addEventListener("click", () => loadInspectedEpoch($("inspect-epoch-id").value));
   $("btn-load-current")?.addEventListener("click", () => loadInspectedEpoch(state.currentEpochId));
   $("btn-refresh-chain")?.addEventListener("click", async () => {
-    // Allow recovering from initial RPC wiring check failure via Refresh (closes Web L-03)
-    if (!state.wiringVerified) await verifyOnChainWiring();
-    await refreshChainState();
-    await loadInspectedEpoch(state.inspectedEpochId);
-    await loadSchedules();
-    await refreshWalletReadiness();
+    // Allow recovering from initial manifest or RPC wiring check failure via Refresh (closes Web L-03)
+    const ensureWiring = async () => {
+      if (!state.deploy) state.deploy = await safeFetchJson("/data/bsc-testnet.json");
+      if (!state.wiringVerified) await verifyOnChainWiring();
+    };
+    await Promise.all([ensureWiring(), refreshChainState()]);
+    await Promise.all([
+      loadInspectedEpoch(state.inspectedEpochId),
+      loadSchedules(),
+      refreshWalletReadiness(),
+    ]);
   });
   $("btn-load-handles")?.addEventListener("click", handleLoadReceiptHandles);
   $("btn-user-decrypt")?.addEventListener("click", handleUserDecrypt);
@@ -2427,9 +2472,11 @@ function wireEvents() {
   if (window.ethereum) {
     window.ethereum.on("accountsChanged", async (accs) => {
       bindWalletAccount(accs?.[0] || null);
-      await refreshWalletReadiness();
-      await loadInspectedEpoch(state.inspectedEpochId, { quiet: true });
-      await loadSchedules();
+      await Promise.all([
+        refreshWalletReadiness(),
+        loadInspectedEpoch(state.inspectedEpochId, { quiet: true }),
+        loadSchedules(),
+      ]);
     });
     window.ethereum.on("chainChanged", async () => {
       state.accountGen += 1;
@@ -2456,47 +2503,78 @@ async function bootstrap() {
   initOscilloscope();
   wireEvents();
 
-  const [depRes, proofRes, hcuRes] = await Promise.all([
-    safeFetchJson("/data/bsc-testnet.json"),
-    safeFetchJson("/data/bsc-testnet-e2e-proof.json"),
-    safeFetchJson("/data/hcu-telemetry.json"),
-  ]);
-  state.deploy = depRes;
-  state.proof = proofRes;
-  state.hcu = hcuRes;
-
-  updateSideChannelLens("buy");
-  renderProofsAndContracts();
-
-  if (state.deploy) {
-    await verifyOnChainWiring();
-    await refreshChainState();
-    if (state.currentEpochId > 0) {
-      await loadInspectedEpoch(state.currentEpochId);
-    }
-    await loadSchedules();
-    setInterval(updateCountdown, 1000);
-    setInterval(async () => {
-      await refreshChainState();
-      if (state.busy) return;
-      if (!state.inspectedLoading) await loadInspectedEpoch(state.inspectedEpochId, { quiet: true });
-      if (state.schedFailed) await loadSchedules();
-    }, 15_000);
-  }
-
-  if (window.ethereum) {
+  // 1. Kick off silent wallet account restore early (local IPC ~5ms) without ever blocking initial paint
+  let walletRestoredLate = false;
+  const walletRestorePromise = (async () => {
+    if (!window.ethereum) return false;
     try {
-      await readWalletChainId();
-      const accs = await window.ethereum.request({ method: "eth_accounts" });
+      const [, accs] = await Promise.all([
+        readWalletChainId(),
+        window.ethereum.request({ method: "eth_accounts" }),
+      ]);
       if (accs?.[0]) {
         bindWalletAccount(accs[0]);
-        await refreshWalletReadiness();
-        await loadInspectedEpoch(state.inspectedEpochId, { quiet: true });
-        await loadSchedules();
+        return true;
       }
     } catch {
       // Ignore silent account restore errors
     }
+    return false;
+  })();
+
+  // 2. Fetch manifest + proofs AND live chain telemetry in parallel immediately.
+  //    Read-only telemetry targets compiled PINNED_RELEASE; all writes stay locked until verifyOnChainWiring() succeeds.
+  const deployPromise = safeFetchJson("/data/bsc-testnet.json").then((depRes) => {
+    state.deploy = depRes;
+    return depRes;
+  });
+
+  const artifactsPromise = Promise.all([
+    deployPromise,
+    safeFetchJson("/data/bsc-testnet-e2e-proof.json"),
+    safeFetchJson("/data/hcu-telemetry.json"),
+  ]).then(([, proofRes, hcuRes]) => {
+    state.proof = proofRes;
+    state.hcu = hcuRes;
+    updateSideChannelLens("buy");
+    renderProofsAndContracts();
+  });
+
+  const wiringPromise = deployPromise.then(() => verifyOnChainWiring());
+
+  let schedulesSawVerified = false;
+  const telemetryPromise = (async () => {
+    await refreshChainState();
+    // Wait briefly for silent wallet restore so first epoch/schedule read already includes user position
+    const restoredInTime = await Promise.race([
+      walletRestorePromise,
+      new Promise((resolve) => setTimeout(() => resolve("timeout"), 400)),
+    ]);
+    if (restoredInTime === "timeout") walletRestoredLate = true;
+    schedulesSawVerified = state.wiringVerified;
+    const followups = [loadSchedules()];
+    if (state.currentEpochId > 0) {
+      followups.unshift(loadInspectedEpoch(state.currentEpochId));
+    }
+    await Promise.all(followups);
+  })();
+
+  await Promise.all([wiringPromise, telemetryPromise, artifactsPromise]);
+
+  setInterval(updateCountdown, 1000);
+  setInterval(async () => {
+    await refreshChainState();
+    if (state.busy) return;
+    if (!state.inspectedLoading) await loadInspectedEpoch(state.inspectedEpochId, { quiet: true });
+    if (state.schedFailed) await loadSchedules();
+  }, 15_000);
+
+  const hasAccount = await walletRestorePromise;
+  if (hasAccount && state.account) {
+    const tasks = [refreshWalletReadiness()];
+    if (walletRestoredLate) tasks.push(loadInspectedEpoch(state.inspectedEpochId, { quiet: true }));
+    if (walletRestoredLate || (state.wiringVerified && !schedulesSawVerified)) tasks.push(loadSchedules());
+    await Promise.all(tasks);
   }
 }
 
