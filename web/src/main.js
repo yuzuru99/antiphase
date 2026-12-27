@@ -86,6 +86,18 @@ const state = {
   schedFailed: false,
   mode: "single",
   side: "buy",
+  lastSide: null,
+  amountTouched: false,
+  amountPct: null,
+  guide: null,
+  guideSeq: 0,
+  guidePending: false,
+  guideRetries: 0,
+  minBlock: 0n,
+  bal: null,
+  balSeq: 0,
+  balHidden: false,
+  balUpdating: false,
   busy: false,
   epochLoadSeq: 0,
   receiptSeq: 0,
@@ -118,6 +130,11 @@ function isZamaNotReady(err) {
 }
 
 function zamaErrText(prefix, err) {
+  for (let e = err; e; e = e.cause) {
+    if (e.code === 4001 || /user (rejected|denied)/i.test(`${e.message || ""} ${e.details || ""}`)) {
+      return "You declined the request in your wallet, so nothing was sent. Click again when you are ready.";
+    }
+  }
   return isZamaNotReady(err)
     ? "Zama gateway has not synced this ciphertext yet (testnet delay, not a refusal). Wait about a minute, then click again."
     : `${prefix}: ${err?.shortMessage || err?.message || "unknown error"}`;
@@ -206,7 +223,7 @@ function setBusy(flag) {
     }
   }
   document
-    .querySelectorAll("[data-mode], [data-side], [data-bnb-eq], [data-drip-id], [data-cancel-id], [data-decrypt-sched-id]")
+    .querySelectorAll("[data-mode], [data-side], [data-pct], [data-drip-id], [data-cancel-id], [data-decrypt-sched-id]")
     .forEach((b) => {
     b.disabled = Boolean(flag);
   });
@@ -214,7 +231,11 @@ function setBusy(flag) {
     syncWalletActionStates();
     updateComposerUI();
     updateEpochActionButtons();
+    applyDefaultAmount(); // the price may have moved while an action was running
+    applyPercent(); // and the balance may have changed
+    if (state.account) refreshGuide();
   }
+  renderGuide();
 }
 
 function clearReceiptOutput(msg = 'Enter an Epoch ID and click "READ CIPHERTEXT HANDLES".') {
@@ -242,6 +263,7 @@ function switchTab(tabName) {
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("active", p.id === `tab-${tabName}`);
   });
+  $("guide")?.classList.toggle("hidden", tabName !== "desk");
 }
 
 let zamaSdkModulesPromise = null;
@@ -384,6 +406,7 @@ async function connectWallet() {
     bindWalletAccount(nextAcc);
     await Promise.all([
       refreshWalletReadiness(),
+      refreshGuide(),
       loadInspectedEpoch(state.inspectedEpochId, { quiet: true }),
       loadSchedules(),
     ]);
@@ -399,6 +422,7 @@ function bindWalletAccount(addr) {
   state.accountGen += 1;
   state.account = normalized;
   state.zamaSdk = null;
+  resetGuide();
   state.walletClient = normalized
     ? createWalletClient({
         account: normalized,
@@ -428,6 +452,7 @@ function bindWalletAccount(addr) {
     $("receipt-trader-addr").value = normalized;
   }
   syncWalletActionStates();
+  renderGuide();
 }
 
 async function refreshWalletReadiness() {
@@ -489,14 +514,14 @@ async function refreshWalletReadiness() {
       document.createTextNode(" · cUSDC: "),
       Object.assign(document.createElement("strong"), {
         className: usdcInit ? "text-sell" : "text-buy",
-        textContent: `${usdcInit ? "Init" : "Mint 1"} / Op:${opUsdc ? "ON" : "OFF"}`,
+        textContent: `${usdcInit ? "minted" : "not minted yet"}, vault access ${opUsdc ? "on" : "off"}`,
       }),
       document.createTextNode(" · cWBNB: "),
       Object.assign(document.createElement("strong"), {
         className: wbnbInit ? "text-sell" : "text-buy",
-        textContent: `${wbnbInit ? "Init" : "Mint 2"} / Op:${opWbnb ? "ON" : "OFF"}`,
+        textContent: `${wbnbInit ? "minted" : "not minted yet"}, vault access ${opWbnb ? "on" : "off"}`,
       }),
-      document.createTextNode(" · Spender: "),
+      document.createTextNode(" · Vault: "),
       Object.assign(document.createElement("span"), { className: "mono", textContent: PINNED_RELEASE.vault })
     );
   } catch (err) {
@@ -544,19 +569,15 @@ async function checkOperatorsAndUniformBalances(snap) {
     throw new Error("Please click '3. APPROVE 30D OP' first so pinned AntiphaseVault can escrow cUSDC & cWBNB.");
   }
 
-  const decryptItems = [];
-  if (!isZeroHandle(hUsdc)) decryptItems.push({ encryptedValue: hUsdc, contractAddress: PINNED_RELEASE.cUSDC });
-  if (!isZeroHandle(hWbnb)) decryptItems.push({ encryptedValue: hWbnb, contractAddress: PINNED_RELEASE.cWBNB });
-
-  let balUsdc = 0n;
-  let balWbnb = 0n;
-  if (decryptItems.length > 0) {
+  let balUsdc;
+  let balWbnb;
+  if (state.bal && state.bal.hUsdc === hUsdc && state.bal.hWbnb === hWbnb) {
+    // Same ciphertexts as the balance on screen: nothing to decrypt again, whichever side is traded
+    balUsdc = state.bal.usdc;
+    balWbnb = state.bal.wbnb;
+  } else {
     setBanner("Running side-independent balance preflight (both tokens decrypted uniformly; no gas)…", "info", snap.accountGen);
-    const sdk = await getZamaSdk();
-    await sdk.permits.grantPermit([PINNED_RELEASE.cUSDC, PINNED_RELEASE.cWBNB]);
-    const vals = await sdk.decryption.decryptValues(decryptItems);
-    if (!isZeroHandle(hUsdc) && vals[hUsdc] !== undefined) balUsdc = BigInt(vals[hUsdc]);
-    if (!isZeroHandle(hWbnb) && vals[hWbnb] !== undefined) balWbnb = BigInt(vals[hWbnb]);
+    [balUsdc, balWbnb] = await decryptBalances(hUsdc, hWbnb);
   }
 
   // Local-only comparison after uniform network traffic completes (omit decrypted balances from persistent banner)
@@ -580,6 +601,9 @@ async function sendTx(label, writeParams, expectedAccount = null, expectedGen = 
   if (receipt.status !== "success") {
     throw new Error(`Transaction reverted on-chain (${hash})`);
   }
+  // Until a node at this block answers, the guide must not suggest a step based on older state
+  if (receipt.blockNumber > state.minBlock) state.minBlock = receipt.blockNumber;
+  state.guidePending = true;
   return receipt;
 }
 
@@ -964,6 +988,10 @@ async function handleSubmitIntent() {
         snap.account,
         snap.accountGen
       );
+      state.lastSide = snap.side;
+      // Back to the default size: a share of what is left after this order is not what the user picked
+      state.amountPct = null;
+      state.amountTouched = false;
       setBanner(
         [
           `Tx included in Epoch #${snap.epochId} (`,
@@ -1029,7 +1057,9 @@ async function handleCloseEpoch(explicitEpochId = null) {
     await refreshChainState();
     await loadInspectedEpoch(targetId);
     setBanner(
-      state.inspectedEpoch?.status === 3
+      state.inspectedEpoch?.status === 3 && state.inspectedEpoch.submissionCount === 0
+        ? [`Epoch #${targetId} had no orders. Epoch #${state.currentEpochId} is open now (`, { tx: rec.transactionHash }, ")."]
+        : state.inspectedEpoch?.status === 3
         ? [`Epoch #${targetId} auto-aborted (below quorum or past 10m close grace; `, { tx: rec.transactionHash }, "). Claim 100% refund."]
         : [`Epoch #${targetId} closed for Zama KMS public decryption (`, { tx: rec.transactionHash }, "). Next epoch auto-opened."],
       "ok",
@@ -1658,6 +1688,423 @@ function escrowKey(h) {
   return h ? `${state.accountGen}:${h.remainingBuyUsdc}:${h.remainingSellWbnb}` : "";
 }
 
+/* ------------------------------------------------------------------ */
+/* Next-step guide & encrypted balance display                          */
+/* ------------------------------------------------------------------ */
+const GUIDE_SCAN_EPOCHS = 30; // how far back to look for an order that still needs CLOSE / FINALIZE / CLAIM
+const GUIDE_MIN_ORDER_SEC = 50; // encryption, wallet prompts and a counter slice rarely fit in less
+const GUIDE_MIN_SLICE_SEC = 8;
+const GUIDE_MIN_GAS_WEI = 500_000_000_000_000n; // 0.0005 tBNB
+const TBNB_FAUCET_URL = "https://www.bnbchain.org/en/testnet-faucet";
+// Seeded public schedules (JUDGES.md), 0.5 BNB per slice: #1 buys, #2 and #5 sell. The opposite side crosses the order.
+const COUNTER_SCHEDULES = { buy: [2, 5, 1], sell: [1, 2, 5], decoy: [2, 5, 1] };
+
+function resetGuide() {
+  state.guideSeq += 1;
+  state.guide = null;
+  state.guidePending = false;
+  state.guideRetries = 0;
+  state.minBlock = 0n;
+  state.balSeq += 1;
+  state.bal = null;
+  state.balHidden = false;
+  state.balUpdating = false;
+  if (state.amountPct !== null) {
+    // The amount came from the previous wallet's balance
+    state.amountPct = null;
+    state.amountTouched = false;
+    applyPercent();
+    applyDefaultAmount();
+  }
+}
+
+/** Reads everything the guide needs at one block that already includes the user's last transaction. */
+async function refreshGuide() {
+  const seq = ++state.guideSeq;
+  const acct = state.account;
+  const gen = state.accountGen;
+  if (!hasVerifiedWallet()) {
+    renderGuide();
+    return;
+  }
+  try {
+    const blk = await state.publicClient.getBlockNumber({ cacheTime: 0 });
+    if (blk < state.minBlock) throw new Error("RPC node is behind the last transaction");
+    const read = (address, abi, functionName, args = []) =>
+      state.publicClient.readContract({ address, abi, functionName, args, blockNumber: blk });
+    const vault = (fn, args) => read(PINNED_RELEASE.vault, VAULT_ABI, fn, args);
+
+    const cur = Number(await vault("currentEpochId"));
+    const ids = [];
+    for (let i = cur; i >= Math.max(1, cur - GUIDE_SCAN_EPOCHS + 1); i--) ids.push(i);
+
+    const [gas, opUsdc, opWbnb, hUsdc, hWbnb, schedules, positions] = await Promise.all([
+      state.publicClient.getBalance({ address: acct }),
+      read(PINNED_RELEASE.cUSDC, WRAPPER_ABI, "isOperator", [acct, PINNED_RELEASE.vault]),
+      read(PINNED_RELEASE.cWBNB, WRAPPER_ABI, "isOperator", [acct, PINNED_RELEASE.vault]),
+      read(PINNED_RELEASE.cUSDC, WRAPPER_ABI, "confidentialBalanceOf", [acct]),
+      read(PINNED_RELEASE.cWBNB, WRAPPER_ABI, "confidentialBalanceOf", [acct]),
+      Promise.all(COUNTER_SCHEDULES.buy.map(async (id) => ({ id, sc: await vault("schedules", [BigInt(id)]) }))),
+      Promise.all(ids.map(async (id) => ({ id, pos: await vault("getPositionHandles", [BigInt(id), acct]) }))),
+    ]);
+
+    const orders = await Promise.all(
+      positions
+        .filter(({ pos }) => pos[0] && !pos[1])
+        .map(async ({ id }) => {
+          const sum = await vault("getEpochSummary", [BigInt(id)]);
+          return {
+            epochId: id,
+            status: Number(sum[0]),
+            closesAt: Number(sum[2]),
+            closedAt: Number(sum[3]),
+            submissionCount: Number(sum[5]),
+          };
+        })
+    );
+    if (seq !== state.guideSeq || gen !== state.accountGen) return;
+
+    state.guide = {
+      gas,
+      opsOn: opUsdc && opWbnb,
+      hUsdc,
+      hWbnb,
+      orders,
+      dueCounters: schedules
+        .filter(({ sc }) => sc[1] && !eqAddr(sc[0], acct) && Number(sc[4]) <= cur)
+        .map(({ id }) => id),
+    };
+    state.guidePending = false;
+    state.guideRetries = 0;
+    renderGuide();
+    if (state.bal && (state.bal.hUsdc !== hUsdc || state.bal.hWbnb !== hWbnb)) refreshBalances();
+  } catch (err) {
+    if (seq !== state.guideSeq) return;
+    if (state.guideRetries < 6) {
+      state.guideRetries += 1;
+      setTimeout(() => {
+        if (seq === state.guideSeq) refreshGuide();
+      }, 1500);
+    } else {
+      state.guidePending = false; // the 15s refresh keeps trying
+      console.warn("Guide refresh warning:", err);
+    }
+    renderGuide();
+  }
+}
+
+/** Order that needs the user first: a live one, then one to close, then to finalize, then to collect. */
+function pickOrder(orders) {
+  const now = chainNowSec();
+  const rank = (o) => (o.status === 0 ? (now < o.closesAt ? 0 : 1) : o.status === 1 ? 2 : 3);
+  return [...orders].sort((a, b) => rank(a) - rank(b) || b.epochId - a.epochId)[0] || null;
+}
+
+async function onInspected(epochId, action) {
+  await loadInspectedEpoch(epochId);
+  if (state.inspectedEpoch?.epochId === epochId) await action();
+}
+
+function guideStep() {
+  const step = (kicker, text, label, run = null) => ({ kicker, text, label, run });
+  if (!state.account) {
+    return step("START", "Connect a wallet to place a private order on BSC Testnet.", "CONNECT WALLET", connectWallet);
+  }
+  if (state.walletChainId != null && state.walletChainId !== BSC_TESTNET_CHAIN_ID) {
+    return step("NETWORK", "Your wallet is on another network. Switch it to BSC Testnet.", "SWITCH NETWORK", handleSwitchNetwork);
+  }
+  if (!state.wiringVerified) {
+    return step("CHECKING", "Checking that the contracts match this release. Refresh if this takes long.", "REFRESH", () =>
+      $("btn-refresh-chain")?.click()
+    );
+  }
+  if (state.busy) return step("WORKING", "Follow the message above. If your wallet is open, confirm there.", "PLEASE WAIT");
+  const g = state.guide;
+  if (!g || state.guidePending) return step("UPDATING", "Reading your wallet from the chain.", "PLEASE WAIT");
+
+  if (g.gas < GUIDE_MIN_GAS_WEI) {
+    return step("GAS", "Your wallet needs a little tBNB to pay for gas. It is free from the BNB Chain faucet.", "OPEN tBNB FAUCET", () =>
+      window.open(TBNB_FAUCET_URL, "_blank", "noopener,noreferrer")
+    );
+  }
+
+  // An order in progress comes before setup: its tokens may be waiting to be collected
+  const o = pickOrder(g.orders);
+  if (o) {
+    const n = o.epochId;
+    const rem = o.closesAt - chainNowSec();
+    if (o.status === 0 && rem > 0) {
+      const counter = COUNTER_SCHEDULES[state.lastSide || state.side].find((id) => g.dueCounters.includes(id));
+      if (o.submissionCount < 2 && counter && rem >= GUIDE_MIN_SLICE_SEC) {
+        return step(
+          `YOUR ORDER IS IN EPOCH #${n}`,
+          `It needs a second wallet. Run a slice of public schedule #${counter} as the other side. ${rem}s left.`,
+          `EXECUTE SLICE #${counter}`,
+          () => executeSlice(counter)
+        );
+      }
+      return step(
+        `YOUR ORDER IS IN EPOCH #${n}`,
+        o.submissionCount < 2
+          ? "Waiting for a second wallet. If nobody joins, you get everything back."
+          : "Both sides are in. You can settle when the timer ends.",
+        `WAIT ${rem}s`
+      );
+    }
+    if (o.status === 0) {
+      return rem > -2
+        ? step(`EPOCH #${n} IS OVER`, "Closing opens in a moment.", "PLEASE WAIT")
+        : step(`EPOCH #${n} IS OVER`, "Close it to settle your order.", `CLOSE EPOCH #${n}`, () =>
+            onInspected(n, () => handleCloseEpoch(n))
+          );
+    }
+    if (o.status === 1) {
+      return chainNowSec() >= o.closedAt + DECRYPT_TIMEOUT_SEC
+        ? step(`EPOCH #${n} IS STUCK`, "Decryption took over an hour. Cancel the epoch to get your order back.", "CANCEL EPOCH", () =>
+            onInspected(n, handleAbortEpoch)
+          )
+        : step(`EPOCH #${n} IS CLOSED`, "Ask Zama to decrypt the net result and settle it.", `FINALIZE EPOCH #${n}`, () =>
+            onInspected(n, handleFinalizeEpoch)
+          );
+    }
+    return o.status === 2
+      ? step(`EPOCH #${n} IS SETTLED`, "Your tokens are ready to collect.", "COLLECT TOKENS", () => onInspected(n, handleClaimEpoch))
+      : step(`EPOCH #${n} WAS CANCELLED`, "Your order did not trade. Take all of it back.", "TAKE REFUND", () =>
+          onInspected(n, handleClaimEpoch)
+        );
+  }
+
+  if (isZeroHandle(g.hUsdc)) {
+    return step("SET UP 1 OF 4", "Get free test cUSDC. Your wallet asks 3 times.", "GET 2,000 cUSDC", handleFaucetUsdc);
+  }
+  if (isZeroHandle(g.hWbnb)) {
+    return step("SET UP 2 OF 4", "Get free test cWBNB. Your wallet asks 3 times.", "GET 5 cWBNB", handleFaucetWbnb);
+  }
+  if (!g.opsOn) {
+    return step("SET UP 3 OF 4", "Let the vault use your test tokens for 30 days. Your wallet asks twice.", "APPROVE VAULT", handleApproveOperators);
+  }
+  if (!state.bal) {
+    return step("SET UP 4 OF 4", "Sign once to see your encrypted balance. Free, no gas.", "SHOW MY BALANCE", handleShowBalance);
+  }
+
+  if (state.oracleStatus !== "live") {
+    return step("PAUSED", "The BNB price feed is not available right now, so orders cannot settle.", "REFRESH", () =>
+      $("btn-refresh-chain")?.click()
+    );
+  }
+  let amt = 0n;
+  try {
+    amt = parseUnits6($("input-amount")?.value || "0");
+  } catch {
+    // shown by the composer
+  }
+  const need = state.mode === "twap" ? amt * BigInt(Math.max(2, Math.min(16, Math.floor(Number($("input-slices")?.value) || 4)))) : amt;
+  if (!state.balUpdating && state.side === "buy" && need > state.bal.usdc) {
+    return step("NOT ENOUGH cUSDC", "This order is bigger than your balance. Lower the amount, or get more test tokens.", "GET 2,000 cUSDC", handleFaucetUsdc);
+  }
+  if (!state.balUpdating && state.side === "sell" && need > state.bal.wbnb) {
+    return step("NOT ENOUGH cWBNB", "This order is bigger than your balance. Lower the amount, or get more test tokens.", "GET 5 cWBNB", handleFaucetWbnb);
+  }
+  if (state.mode === "twap") {
+    return step("NEW ORDER", "Set the amount and number of epochs below, then create the schedule.", "CREATE TWAP", handleSubmitIntent);
+  }
+  const rem = state.currentEpochClosesAt - chainNowSec();
+  if (rem <= 0) {
+    return step("NEW ORDER", "The last epoch is over. Open a new one, then you have 90 seconds to order.", "OPEN NEW EPOCH", handleSubmitIntent);
+  }
+  if (rem < GUIDE_MIN_ORDER_SEC) {
+    return step("NEW ORDER", "This epoch ends too soon to encrypt an order. Open the next one after the timer.", `WAIT ${rem}s`);
+  }
+  if (state.side === "decoy") {
+    return step("NEW ORDER", `Send a decoy: 0 tokens, looks like any other order. ${rem}s left.`, "SUBMIT DECOY", handleSubmitIntent);
+  }
+  // Rounded, not truncated: 0.499999 reads as 0.5000
+  const other = state.side === "buy" ? (amt * 1_000_000n) / state.priceE6 + 50n : (amt * state.priceE6) / 1_000_000n + 5_000n;
+  return state.side === "buy"
+    ? step("NEW ORDER", `Pay ${fmtE6(amt, 2)} cUSDC for about ${fmtE6(other, 4)} cWBNB, or change it below. ${rem}s left.`, "SUBMIT BUY", handleSubmitIntent)
+    : step("NEW ORDER", `Sell ${fmtE6(amt, 4)} cWBNB for about ${fmtE6(other, 2)} cUSDC, or change it below. ${rem}s left.`, "SUBMIT SELL", handleSubmitIntent);
+}
+
+function renderGuide() {
+  const s = guideStep();
+  const put = (id, v) => {
+    const el = $(id);
+    if (el && el.textContent !== v) el.textContent = v;
+  };
+  put("guide-kicker", s.kicker);
+  put("guide-text", s.text);
+  put("btn-guide", s.label);
+  const btn = $("btn-guide");
+  if (btn) btn.disabled = !s.run;
+
+  const g = state.guide;
+  const b = state.bal;
+  const cell = (handle, val, digits) => {
+    if (!state.account || !g) return "—";
+    if (isZeroHandle(handle)) return "0.00";
+    return b && !state.balHidden ? fmtE6(val, digits) : "••••";
+  };
+  put("bal-usdc", cell(g?.hUsdc, b?.usdc, 2));
+  put("bal-wbnb", cell(g?.hWbnb, b?.wbnb, 4));
+  document.querySelector(".guide-bal")?.classList.toggle("updating", Boolean(b) && state.balUpdating);
+  const show = $("btn-show-balance");
+  if (show) {
+    show.disabled = !g || state.busy || (isZeroHandle(g.hUsdc) && isZeroHandle(g.hWbnb));
+    put("btn-show-balance", b && state.balUpdating ? "UPDATING" : b && !state.balHidden ? "HIDE" : "SHOW BALANCE");
+  }
+}
+
+/** Decrypts BOTH balances together, so the request looks the same whichever side the user trades. */
+async function loadBalances() {
+  const acct = state.account;
+  const gen = state.accountGen;
+  const seq = ++state.balSeq;
+  const [hUsdc, hWbnb] = await Promise.all(
+    [PINNED_RELEASE.cUSDC, PINNED_RELEASE.cWBNB].map((address) =>
+      state.publicClient.readContract({ address, abi: WRAPPER_ABI, functionName: "confidentialBalanceOf", args: [acct] })
+    )
+  );
+  const [usdc, wbnb] = await decryptBalances(hUsdc, hWbnb);
+  if (gen !== state.accountGen || seq !== state.balSeq) return false;
+  state.bal = { usdc, wbnb, hUsdc, hWbnb };
+  applyPercent(); // keep the chosen share right after the balance changed
+  return true;
+}
+
+async function decryptBalances(hUsdc, hWbnb) {
+  const items = [];
+  if (!isZeroHandle(hUsdc)) items.push({ encryptedValue: hUsdc, contractAddress: PINNED_RELEASE.cUSDC });
+  if (!isZeroHandle(hWbnb)) items.push({ encryptedValue: hWbnb, contractAddress: PINNED_RELEASE.cWBNB });
+  if (items.length === 0) return [0n, 0n];
+  const sdk = await getZamaSdk();
+  await sdk.permits.grantPermit([PINNED_RELEASE.cUSDC, PINNED_RELEASE.cWBNB]);
+  const vals = await sdk.decryption.decryptValues(items);
+  // A missing value is a failed read, never a zero balance
+  const pick = (h) => {
+    if (isZeroHandle(h)) return 0n;
+    if (vals[h] === undefined) throw new Error("Zama returned no value for your balance. Try again.");
+    return BigInt(vals[h]);
+  };
+  return [pick(hUsdc), pick(hWbnb)];
+}
+
+/** Silent refresh after a balance changed. The permit is already signed, so the wallet does not pop up. */
+async function refreshBalances() {
+  if (state.balUpdating || !state.bal) return;
+  const gen = state.accountGen;
+  state.balUpdating = true;
+  renderGuide();
+  try {
+    await loadBalances();
+  } catch (err) {
+    console.warn("Balance refresh warning:", err); // handles still differ, so the next refresh retries
+  } finally {
+    if (gen === state.accountGen) state.balUpdating = false;
+    renderGuide();
+  }
+}
+
+async function handleShowBalance() {
+  if (state.bal) {
+    state.balHidden = !state.balHidden;
+    renderGuide();
+    return;
+  }
+  if (!canWriteOnChain()) return;
+  const gen = state.accountGen;
+  setBusy(true);
+  try {
+    await ensureBscTestnet();
+    setBanner("Sign in your wallet to decrypt your balance. This is free and sends no transaction.", "info", gen);
+    if (await loadBalances()) {
+      state.balHidden = false;
+      setBanner("Balance decrypted. Only this browser can see it, and it updates after every action.", "ok", gen);
+    }
+  } catch (err) {
+    setBanner(zamaErrText("Could not read your balance", err), "err", gen);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function handleSwitchNetwork() {
+  try {
+    await ensureBscTestnet();
+  } catch (err) {
+    setBanner(`Could not switch network: ${err?.shortMessage || err?.message || "unknown error"}`, "err", state.accountGen);
+  }
+}
+
+async function executeSlice(scheduleId) {
+  if (!canWriteOnChain()) return;
+  const acct = state.account;
+  const acctGen = state.accountGen;
+  setBusy(true);
+  try {
+    const rec = await sendTx(
+      `Executing TWAP schedule #${scheduleId} slice`,
+      {
+        address: PINNED_RELEASE.vault,
+        abi: VAULT_ABI,
+        functionName: "executeScheduleSlice",
+        args: [BigInt(scheduleId)],
+      },
+      acct,
+      acctGen
+    );
+    setBanner([`TWAP slice dripped into Epoch #${state.currentEpochId} (`, { tx: rec.transactionHash }, ")."], "ok", acctGen);
+    await loadSchedules();
+    await loadInspectedEpoch(state.currentEpochId);
+  } catch (err) {
+    setBanner(`Slice execution failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", acctGen);
+  } finally {
+    setBusy(false);
+  }
+}
+
+/** Until the user edits it, the amount stays at 0.5 BNB: the size of the public schedules, so both sides cancel exactly. */
+function applyDefaultAmount() {
+  if (state.amountTouched || state.busy) return;
+  const el = $("input-amount");
+  if (!el) return;
+  if (state.side === "sell") el.value = "0.50";
+  else if (state.side === "buy" && state.oracleStatus === "live" && state.priceE6 > 0n) {
+    el.value = fmtE6(state.priceE6 / 2n, 6).replaceAll(",", "");
+  }
+}
+
+/** Amount as a share of the decrypted balance. A TWAP escrows every slice up front, so its share is split across them. */
+function applyPercent() {
+  document.querySelectorAll("[data-pct]").forEach((b) => b.classList.toggle("active", Number(b.dataset.pct) === state.amountPct));
+  if (state.amountPct === null || !state.bal || state.busy || state.side === "decoy") return;
+  const bal = state.side === "buy" ? state.bal.usdc : state.bal.wbnb;
+  const slices = state.mode === "twap" ? BigInt(Math.max(2, Math.min(16, Math.floor(Number($("input-slices")?.value) || 4)))) : 1n;
+  $("input-amount").value = fmtE6((bal * BigInt(state.amountPct)) / 100n / slices, 6).replaceAll(",", "");
+}
+
+async function handlePickPercent(pct) {
+  if (state.busy) return;
+  if (!state.account) {
+    setBanner("Connect your wallet first. Percentages use your own balance.", "err");
+    return;
+  }
+  if (!state.bal) await handleShowBalance(); // one free signature, then the amount is filled in
+  if (!state.bal) return;
+  if ((state.side === "buy" ? state.bal.usdc : state.bal.wbnb) === 0n) {
+    setBanner(
+      state.side === "buy" ? "You have no cUSDC yet. Get 2,000 test cUSDC first." : "You have no cWBNB yet. Get 5 test cWBNB first.",
+      "err",
+      state.accountGen
+    );
+    return;
+  }
+  state.amountPct = pct;
+  state.amountTouched = true;
+  applyPercent();
+  updateComposerUI();
+  renderGuide();
+}
+
 async function loadSchedules() {
   const wrap = $("schedules-list");
   if (!wrap) return;
@@ -1777,32 +2224,7 @@ async function loadSchedules() {
     });
 
     wrap.querySelectorAll("[data-drip-id]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (!canWriteOnChain()) return;
-        const acct = state.account;
-        const acctGen = state.accountGen;
-        setBusy(true);
-        try {
-          const rec = await sendTx(
-            `Executing TWAP schedule #${btn.dataset.dripId} slice`,
-            {
-              address: PINNED_RELEASE.vault,
-              abi: VAULT_ABI,
-              functionName: "executeScheduleSlice",
-              args: [BigInt(btn.dataset.dripId)],
-            },
-            acct,
-            acctGen
-          );
-          setBanner([`TWAP slice dripped into Epoch #${state.currentEpochId} (`, { tx: rec.transactionHash }, ")."], "ok", acctGen);
-          await loadSchedules();
-          await loadInspectedEpoch(state.currentEpochId);
-        } catch (err) {
-          setBanner(`Slice execution failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", acctGen);
-        } finally {
-          setBusy(false);
-        }
-      });
+      btn.addEventListener("click", () => executeSlice(btn.dataset.dripId));
     });
 
     wrap.querySelectorAll("[data-cancel-id]").forEach((btn) => {
@@ -2015,6 +2437,7 @@ async function refreshChainState() {
     const curBtn = $("btn-load-current");
     if (curBtn) curBtn.textContent = `CURRENT #${state.currentEpochId}`;
 
+    applyDefaultAmount();
     updateComposerUI();
     updateCountdown();
   } catch (err) {
@@ -2036,6 +2459,7 @@ function updateCountdown() {
   el.textContent = rem > 0 ? `${rem}s` : "ELAPSED";
   updateComposerUI();
   updateEpochActionButtons();
+  renderGuide();
   if (state.schedKey !== null && state.schedKey !== scheduleEpochKey()) loadSchedules();
 }
 
@@ -2389,19 +2813,8 @@ function wireEvents() {
     tab.addEventListener("click", () => switchTab(tab.dataset.tab));
   });
 
-  document.querySelectorAll("[data-bnb-eq]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (state.busy) return;
-      const bnbE6 = parseUnits6(btn.dataset.bnbEq);
-      if (state.side === "buy" && state.oracleStatus === "live" && state.priceE6 > 0n) {
-        const usdE6 = (bnbE6 * state.priceE6) / 1_000_000n;
-        // Full 6 decimals: a rounded amount leaves a residual that the Reserve has to fill
-        $("input-amount").value = fmtE6(usdE6, 6).replaceAll(",", "");
-      } else if (state.side === "sell") {
-        $("input-amount").value = fmtE6(bnbE6, 2).replaceAll(",", "");
-      }
-      updateComposerUI();
-    });
+  document.querySelectorAll("[data-pct]").forEach((btn) => {
+    btn.addEventListener("click", () => handlePickPercent(Number(btn.dataset.pct)));
   });
 
   document.querySelectorAll("[data-jump-ep]").forEach((btn) => {
@@ -2413,7 +2826,9 @@ function wireEvents() {
       if (state.busy) return;
       state.mode = btn.dataset.mode;
       document.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("active", b === btn));
+      applyPercent();
       updateComposerUI();
+      renderGuide();
     });
   });
 
@@ -2422,16 +2837,26 @@ function wireEvents() {
       if (state.busy) return;
       state.side = btn.dataset.side;
       document.querySelectorAll("[data-side]").forEach((b) => b.classList.toggle("active", b === btn));
-      if (state.side === "buy" && state.oracleStatus === "live" && state.priceE6 > 0n) {
-        $("input-amount").value = fmtE6(state.priceE6, 6).replaceAll(",", "");
-      }
-      if (state.side === "sell") $("input-amount").value = "1.00";
+      state.amountTouched = false;
+      state.amountPct = null;
+      applyPercent();
+      applyDefaultAmount();
       updateComposerUI();
+      renderGuide();
     });
   });
 
-  $("input-amount")?.addEventListener("input", updateComposerUI);
-  $("input-slices")?.addEventListener("input", updateComposerUI);
+  $("input-amount")?.addEventListener("input", () => {
+    state.amountTouched = true;
+    state.amountPct = null;
+    applyPercent();
+    updateComposerUI();
+    renderGuide();
+  });
+  $("input-slices")?.addEventListener("input", () => {
+    applyPercent();
+    updateComposerUI();
+  });
 
   // Clear decrypted receipt immediately when selection inputs change (closes Web M-01)
   $("receipt-epoch-id")?.addEventListener("input", () => clearReceiptOutput());
@@ -2455,6 +2880,8 @@ function wireEvents() {
   });
 
   $("btn-connect")?.addEventListener("click", connectWallet);
+  $("btn-guide")?.addEventListener("click", () => guideStep().run?.());
+  $("btn-show-balance")?.addEventListener("click", handleShowBalance);
   $("btn-faucet-usdc")?.addEventListener("click", handleFaucetUsdc);
   $("btn-faucet-wbnb")?.addEventListener("click", handleFaucetWbnb);
   $("btn-approve-ops")?.addEventListener("click", handleApproveOperators);
@@ -2477,6 +2904,7 @@ function wireEvents() {
       loadInspectedEpoch(state.inspectedEpochId),
       loadSchedules(),
       refreshWalletReadiness(),
+      refreshGuide(),
     ]);
   });
   $("btn-load-handles")?.addEventListener("click", handleLoadReceiptHandles);
@@ -2488,6 +2916,7 @@ function wireEvents() {
       bindWalletAccount(accs?.[0] || null);
       await Promise.all([
         refreshWalletReadiness(),
+        refreshGuide(),
         loadInspectedEpoch(state.inspectedEpochId, { quiet: true }),
         loadSchedules(),
       ]);
@@ -2497,7 +2926,9 @@ function wireEvents() {
       state.zamaSdk = null;
       clearReceiptOutput();
       clearBanner();
+      state.balUpdating = false;
       await readWalletChainId();
+      refreshGuide();
       await refreshWalletReadiness();
     });
   }
@@ -2516,6 +2947,17 @@ async function safeFetchJson(url) {
 async function bootstrap() {
   initOscilloscope();
   wireEvents();
+  const topbar = document.querySelector(".topbar");
+  if (topbar) {
+    // The guide sticks right under the header, whose height changes when it wraps and which scrolls away on phones
+    const fit = () =>
+      document.documentElement.style.setProperty(
+        "--topbar-h",
+        getComputedStyle(topbar).position === "sticky" ? `${topbar.offsetHeight}px` : "0px"
+      );
+    new ResizeObserver(fit).observe(topbar);
+    fit();
+  }
 
   // 1. Kick off silent wallet account restore early (local IPC ~5ms) without ever blocking initial paint
   let walletRestoredLate = false;
@@ -2579,6 +3021,7 @@ async function bootstrap() {
   setInterval(async () => {
     await refreshChainState();
     if (state.busy) return;
+    if (state.account) refreshGuide();
     if (!state.inspectedLoading) await loadInspectedEpoch(state.inspectedEpochId, { quiet: true });
     if (state.schedFailed) await loadSchedules();
   }, 15_000);
@@ -2588,7 +3031,7 @@ async function bootstrap() {
   // readiness text and schedule buttons were then rendered as locked
   if (state.account) {
     const accountArrivedLate = walletRestoredLate || !hasAccount;
-    const tasks = [refreshWalletReadiness()];
+    const tasks = [refreshWalletReadiness(), refreshGuide()];
     if (accountArrivedLate) tasks.push(loadInspectedEpoch(state.inspectedEpochId, { quiet: true }));
     if (accountArrivedLate || (state.wiringVerified && !schedulesSawVerified)) tasks.push(loadSchedules());
     await Promise.all(tasks);

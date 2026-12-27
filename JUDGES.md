@@ -62,6 +62,8 @@ Everything below is **live on BNB Smart Chain Testnet (Chain ID 97)**, verified 
 
 ## 3. Interactive Testnet Walkthrough with MetaMask / Rabby (2 Minutes)
 
+> **Shortest path:** the strip at the top of the Desk always shows the next step as one button (get test tokens, approve, show your balance, order, execute a counter slice, close, finalize, collect or take a refund). Clicking only that button completes the whole flow below.
+
 1. Connect a wallet on **BSC Testnet (Chain ID 97)** (the desk verifies pinned v2.1 contract addresses, wrapper `underlying()`, Chainlink `feed()`, and immutable wiring at a single block before enabling writes; `REVOKE OP` remains active independently).
 2. Complete the 3 setup steps in **Testnet ERC-7984 Readiness**:
    - `1. MINT 2,000 cUSDC` (sets exact 2,000 USDCMock allowance before wrapping into Zama's `cUSDCMock`)
@@ -69,7 +71,7 @@ Everything below is **live on BNB Smart Chain Testnet (Chain ID 97)**, verified 
    - `3. APPROVE 30D OP` (30-day bounded operator approval for the pinned Vault, revocable anytime with `REVOKE OP`)
 3. If the current 90-second epoch window has elapsed, click **`CLOSE ELAPSED EPOCH`** to rotate cleanly into a fresh 90-second open epoch (epochs closed more than `10 minutes` past `closesAt` auto-abort cleanly for 100% refunds).
 4. Submit a `BUY` (`>= $10` cumulative for active quorum), `SELL` (`>= 0.02 cWBNB` cumulative), or `DECOY (0, 0)` slice — both browser balance preflight and on-chain execution are side-independent. Browser encryption takes roughly `20-35s` plus wallet prompts, so start right after the new epoch opens.
-5. **Testing alone? Get an exact 100% internal cross:** choose `BUY`, click the **`0.5`** quick amount, submit, then click `EXECUTE SLICE` on **Schedule `#2`** (`SELL 0.5 cWBNB`) before the 90s timer ends. This satisfies `k >= 2`, and both net residual fields read `0.000000` (the Reserve is not touched) as long as the Chainlink price does not move before close. Schedule `#1` is also a `BUY`, so pairing it with your `BUY` meets quorum but is filled by the Reserve instead of crossing.
+5. **Testing alone? Get an exact 100% internal cross:** choose `BUY`, keep the default amount (it tracks `0.5` BNB at the live price), submit, then click `EXECUTE SLICE` on **Schedule `#2`** or **`#5`** (each `SELL 0.5 cWBNB` per slice) before the 90s timer ends. This satisfies `k >= 2`, and both net residual fields read `0.000000` (the Reserve is not touched) as long as the Chainlink price does not move before close. The `25% / 50% / 75% / MAX` buttons size the order from your own decrypted balance instead; the Reserve then fills the difference. Schedule `#1` is also a `BUY`, so pairing it with your `BUY` meets quorum but is filled by the Reserve instead of crossing.
 6. After the 90s deadline (within the 10m close grace) click `1. CLOSE EPOCH`, `2. FINALIZE KMS`, and `3. CLAIM / REFUND`. If you missed the window and were the only active wallet, the epoch aborts and `3. CLAIM / REFUND` returns 100% of your order.
 7. Open **`Audit`** to sign an EIP-712 permit and decrypt your private receipt, verify `AUDITOR ACL: CURRENT`, or grant/refresh scoped single-epoch access to a non-zero auditor address.
 

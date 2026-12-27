@@ -61,8 +61,23 @@
       </header>
 
       <main id="top" class="main">
-        <!-- Global Execution Toast Banner -->
-        <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
+        <!-- Status banner + next-step guide: stays in view so one button is always enough -->
+        <div class="guide-dock">
+          <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
+          <section id="guide" class="guide" aria-label="Next step and your balance">
+            <div class="guide-step">
+              <span id="guide-kicker" class="panel-kicker mono">START</span>
+              <p id="guide-text" class="guide-text">Connect a wallet to place a private order on BSC Testnet.</p>
+            </div>
+            <button id="btn-guide" class="btn btn-white guide-btn" type="button">CONNECT WALLET</button>
+            <div class="guide-bal mono" aria-label="Your balance">
+              <span class="guide-bal-label">BALANCE</span>
+              <span class="guide-bal-item"><strong id="bal-usdc">&mdash;</strong> cUSDC</span>
+              <span class="guide-bal-item"><strong id="bal-wbnb">&mdash;</strong> cWBNB</span>
+              <button id="btn-show-balance" class="btn-micro mono" type="button" disabled>SHOW BALANCE</button>
+            </div>
+          </section>
+        </div>
 
         <!-- ============================================================= -->
         <!-- VIEW 1: DESK (Panoramic DSP Signal Analyzer + 3-Column Dock)  -->
@@ -139,10 +154,10 @@
                 <div class="well-top mono">
                   <label id="lbl-amount" for="input-amount">BUY SLICE AMOUNT (cUSDC)</label>
                   <div id="quick-amounts" class="quick-row">
-                    <button type="button" class="q-chip" data-bnb-eq="0.5">0.5</button>
-                    <button type="button" class="q-chip" data-bnb-eq="1">1</button>
-                    <button type="button" class="q-chip" data-bnb-eq="2">2</button>
-                    <button type="button" class="q-chip" data-bnb-eq="5">5 BNB</button>
+                    <button type="button" class="q-chip" data-pct="25" title="25% of your balance">25%</button>
+                    <button type="button" class="q-chip" data-pct="50" title="50% of your balance">50%</button>
+                    <button type="button" class="q-chip" data-pct="75" title="75% of your balance">75%</button>
+                    <button type="button" class="q-chip" data-pct="100" title="Your whole balance">MAX</button>
                   </div>
                 </div>
                 <div class="well-input-row">
