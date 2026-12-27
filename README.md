@@ -118,7 +118,7 @@ npm install --legacy-peer-deps
 # Run full Foundry FHEVM test suite (24 test functions + 128 fuzz runs + HCU metering)
 forge test -vv
 
-# Build and run hardened web desk locally (with CSP including :8545 backup RPC & COOP/COEP headers)
+# Build and run hardened web desk locally (with CSP including official backup RPCs & COOP/COEP headers)
 npm --prefix web install
 npm --prefix web run build
 node web/server.mjs

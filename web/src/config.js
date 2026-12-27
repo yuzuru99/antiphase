@@ -3,8 +3,12 @@ import { parseAbi } from "viem";
 export const BSC_TESTNET_CHAIN_ID = 97;
 export const BSC_TESTNET_HEX = "0x61";
 export const BSC_TESTNET_RPC = "https://bsc-testnet-rpc.publicnode.com";
-export const BSC_TESTNET_BACKUP_RPC = "https://data-seed-prebsc-1-s1.bnbchain.org:8545";
-export const BSC_TESTNET_BACKUP_RPC_2 = "https://data-seed-prebsc-2-s1.bnbchain.org:8545";
+// Official endpoints (docs.bnbchain.org), all on port 443: many mobile networks block the older :8545 ones
+export const BSC_TESTNET_BACKUP_RPCS = [
+  "https://bsc-testnet-dataseed.bnbchain.org",
+  "https://bsc-testnet.bnbchain.org",
+  "https://bsc-prebsc-dataseed.bnbchain.org",
+];
 export const BSCSCAN_BASE = "https://testnet.bscscan.com";
 export const SOURCIFY_REPO_BASE = "https://repo.sourcify.dev/contracts/full_match/97";
 

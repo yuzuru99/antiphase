@@ -11,8 +11,7 @@ import {
   BSC_TESTNET_CHAIN_ID,
   BSC_TESTNET_HEX,
   BSC_TESTNET_RPC,
-  BSC_TESTNET_BACKUP_RPC,
-  BSC_TESTNET_BACKUP_RPC_2,
+  BSC_TESTNET_BACKUP_RPCS,
   BSCSCAN_BASE,
   SOURCIFY_REPO_BASE,
   PINNED_RELEASE,
@@ -40,6 +39,19 @@ const MAX_CLOSE_GRACE_SEC = 600;
 
 const eqAddr = (a, b) => String(a || "").toLowerCase() === String(b || "").toLowerCase();
 
+const ALL_RPCS = [BSC_TESTNET_RPC, ...BSC_TESTNET_BACKUP_RPCS];
+
+function makePublicClient(urls) {
+  return createPublicClient({
+    chain: viemBscTestnet,
+    batch: { multicall: { wait: 16 } },
+    transport: fallback(
+      urls.map((url) => http(url, { batch: { wait: 16 }, timeout: 3_500, retryCount: 0 })),
+      { retryCount: 1, retryDelay: 200 }
+    ),
+  });
+}
+
 const state = {
   deploy: null,
   wiringVerified: false,
@@ -48,18 +60,8 @@ const state = {
   reserveOwner: null,
   proof: null,
   hcu: null,
-  publicClient: createPublicClient({
-    chain: viemBscTestnet,
-    batch: { multicall: { wait: 16 } },
-    transport: fallback(
-      [
-        http(BSC_TESTNET_RPC, { batch: { wait: 16 }, timeout: 3_500, retryCount: 0 }),
-        http(BSC_TESTNET_BACKUP_RPC, { batch: { wait: 16 }, timeout: 3_500, retryCount: 0 }),
-        http(BSC_TESTNET_BACKUP_RPC_2, { batch: { wait: 16 }, timeout: 4_500, retryCount: 1, retryDelay: 250 }),
-      ],
-      { retryCount: 1, retryDelay: 200 }
-    ),
-  }),
+  rpcUrl: BSC_TESTNET_RPC,
+  publicClient: makePublicClient(ALL_RPCS),
   walletClient: null,
   account: null,
   accountGen: 0,
@@ -328,6 +330,70 @@ async function readWalletChainId() {
   return state.walletChainId;
 }
 
+/** Resolves to the URL if it answers for BSC Testnet from this device, else rejects. */
+async function probeRpc(url, timeoutMs = 4_000) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if ((await res.json())?.result !== BSC_TESTNET_HEX) throw new Error(`${url} is not serving BSC Testnet`);
+  return url;
+}
+
+/**
+ * Some networks block the primary RPC. Every read would then wait for its timeout first, so put an endpoint that
+ * answers in front. Backups are only asked when the primary has not answered within 0.7s.
+ */
+async function pickRpc() {
+  const backups = new Promise((r) => setTimeout(r, 700)).then(() => Promise.any(BSC_TESTNET_BACKUP_RPCS.map((u) => probeRpc(u))));
+  const best = await Promise.any([probeRpc(BSC_TESTNET_RPC), backups]).catch(() => null);
+  if (!best || best === state.rpcUrl) return;
+  state.rpcUrl = best;
+  state.publicClient = makePublicClient([best, ...ALL_RPCS.filter((u) => u !== best)]);
+  state.zamaSdk = null; // rebuilt on next use with the new client
+}
+
+const isUnknownChainError = (err) =>
+  err?.code === 4902 || err?.data?.originalError?.code === 4902 || /unrecognized chain|wallet_addEthereumChain/i.test(err?.message || "");
+
+/**
+ * Wallets such as Brave test the first RPC URL themselves and refuse the network if that single check fails.
+ * So offer URLs that already answer on this device, and try the next one when the wallet's own check fails.
+ */
+async function addBscTestnet() {
+  // Official endpoint first, then another provider in case the whole domain is blocked
+  const order = [BSC_TESTNET_BACKUP_RPCS[0], BSC_TESTNET_RPC, ...BSC_TESTNET_BACKUP_RPCS.slice(1)];
+  const checked = await Promise.allSettled(order.map((u) => probeRpc(u)));
+  const alive = order.filter((_, i) => checked[i].status === "fulfilled");
+  const urls = [...alive, ...order.filter((u) => !alive.includes(u))].slice(0, 3);
+  for (let i = 0; i < urls.length; i++) {
+    try {
+      await window.ethereum.request({
+        method: "wallet_addEthereumChain",
+        params: [
+          {
+            chainId: BSC_TESTNET_HEX,
+            chainName: "BNB Smart Chain Testnet",
+            nativeCurrency: { name: "tBNB", symbol: "tBNB", decimals: 18 },
+            rpcUrls: [...urls.slice(i), ...urls.slice(0, i)],
+            blockExplorerUrls: [BSCSCAN_BASE],
+          },
+        ],
+      });
+      return;
+    } catch (err) {
+      // Brave reports a failed RPC check with code 4001 too, in the phone's language, but always names the method
+      if (!/eth_chainId/i.test(err?.message || "")) throw err;
+    }
+  }
+  throw new Error(
+    `Your wallet could not reach BSC Testnet, so it did not add the network. Add it by hand in the wallet's network settings: ` +
+      `chain ID 97, symbol tBNB, RPC ${urls[0]}`
+  );
+}
+
 async function ensureBscTestnet() {
   if (!window.ethereum) {
     throw new Error("No EVM wallet detected (install MetaMask, Rabby, or OKX Wallet).");
@@ -340,21 +406,11 @@ async function ensureBscTestnet() {
       params: [{ chainId: BSC_TESTNET_HEX }],
     });
   } catch (err) {
-    if (err.code === 4902) {
-      await window.ethereum.request({
-        method: "wallet_addEthereumChain",
-        params: [
-          {
-            chainId: BSC_TESTNET_HEX,
-            chainName: "BNB Smart Chain Testnet",
-            nativeCurrency: { name: "tBNB", symbol: "tBNB", decimals: 18 },
-            rpcUrls: [BSC_TESTNET_RPC],
-            blockExplorerUrls: [BSCSCAN_BASE],
-          },
-        ],
-      });
-    } else {
-      throw err;
+    if (!isUnknownChainError(err)) throw err;
+    await addBscTestnet();
+    // Some wallets add the network without switching to it
+    if ((await readWalletChainId()) !== BSC_TESTNET_CHAIN_ID) {
+      await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: BSC_TESTNET_HEX }] });
     }
   }
 
@@ -399,17 +455,36 @@ function syncWalletActionStates() {
 
 async function connectWallet() {
   try {
-    await ensureBscTestnet();
+    if (!window.ethereum) throw new Error("No EVM wallet detected (install MetaMask, Rabby, or OKX Wallet).");
     const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
     const nextAcc = accounts?.[0];
     if (!nextAcc) return;
+    // Connect first: a network problem then leaves the guide on SWITCH NETWORK instead of a dead end
+    await readWalletChainId();
     bindWalletAccount(nextAcc);
+    let networkError = null;
+    try {
+      await ensureBscTestnet();
+    } catch (err) {
+      networkError = err;
+    }
     await Promise.all([
       refreshWalletReadiness(),
       refreshGuide(),
       loadInspectedEpoch(state.inspectedEpochId, { quiet: true }),
       loadSchedules(),
     ]);
+    if (networkError) {
+      const declined = networkError.code === 4001;
+      setBanner(
+        `Wallet connected, but it is not on BSC Testnet yet. ${
+          declined ? "You declined the network request. Press SWITCH NETWORK to try again." : networkError.message || ""
+        }`,
+        "err",
+        state.accountGen
+      );
+      return;
+    }
     setBanner(["Wallet connected on BSC Testnet (Chain 97): ", { mono: shortHex(nextAcc, 10, 8) }], "ok", state.accountGen);
   } catch (err) {
     setBanner(`Wallet connection error: ${err?.shortMessage || err?.message || "unknown error"}`, "err", state.accountGen);
@@ -2030,6 +2105,10 @@ async function handleShowBalance() {
 async function handleSwitchNetwork() {
   try {
     await ensureBscTestnet();
+    clearBanner();
+    renderGuide();
+    refreshGuide();
+    refreshWalletReadiness();
   } catch (err) {
     setBanner(`Could not switch network: ${err?.shortMessage || err?.message || "unknown error"}`, "err", state.accountGen);
   }
@@ -2996,10 +3075,12 @@ async function bootstrap() {
     renderProofsAndContracts();
   });
 
-  const wiringPromise = deployPromise.then(() => verifyOnChainWiring());
+  const rpcReady = pickRpc();
+  const wiringPromise = Promise.all([deployPromise, rpcReady]).then(() => verifyOnChainWiring());
 
   let schedulesSawVerified = false;
   const telemetryPromise = (async () => {
+    await rpcReady;
     await refreshChainState();
     // Wait briefly for silent wallet restore so first epoch/schedule read already includes user position
     const restoredInTime = await Promise.race([
@@ -3019,7 +3100,9 @@ async function bootstrap() {
 
   setInterval(updateCountdown, 1000);
   setInterval(async () => {
+    const t0 = Date.now();
     await refreshChainState();
+    if (Date.now() - t0 > 3_000) await pickRpc(); // the current endpoint has started to time out
     if (state.busy) return;
     if (state.account) refreshGuide();
     if (!state.inspectedLoading) await loadInspectedEpoch(state.inspectedEpochId, { quiet: true });
