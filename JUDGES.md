@@ -2,6 +2,8 @@
 
 Everything below is **live on BNB Smart Chain Testnet (Chain ID 97)**, verified **5/5 `exact_match` on Sourcify**, **ownerless/immutable** (`owner() == 0x0` on `AntiphaseVault`, `AntiphaseReserve`, and `AntiphasePriceOracle`), and reproducible locally with `forge test -vv` (**24/24 tests + 128 fuzz runs**).
 
+> **Ownerless Testnet Design Note:** Renouncing ownership permanently freezes the live testnet parameters (`epochDuration = 90s`, `minActiveQuorum = 2`, `$10 / 0.02 cWBNB` anti-dust floor) and permanently disables `executeWithdrawReserve` — the seeded mock testnet reserve can only ever settle epochs, with no admin escape hatch (`seedLiquidity` remains permissionless). The `10-minute` `MAX_CLOSE_GRACE` window is an intentional liveness tradeoff for permissionless closing.
+
 ---
 
 ## 1. Zero-Wallet Live Verification (60 Seconds)
