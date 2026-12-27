@@ -109,6 +109,20 @@ function makeExplorerLinkNode(href, label) {
   return a;
 }
 
+// The Zama gateway can lag behind BSC for fresh ciphertexts: that is a retry, not an ACL refusal
+function isZamaNotReady(err) {
+  for (let e = err; e; e = e.cause) {
+    if (/readiness_check_timed_out|not ready for decryption/i.test(`${e.shortMessage || ""} ${e.message || ""}`)) return true;
+  }
+  return false;
+}
+
+function zamaErrText(prefix, err) {
+  return isZamaNotReady(err)
+    ? "Zama gateway has not synced this ciphertext yet (testnet delay, not a refusal). Wait about a minute, then click again."
+    : `${prefix}: ${err?.shortMessage || err?.message || "unknown error"}`;
+}
+
 function clearBanner() {
   const el = $("status-banner");
   if (!el) return;
@@ -992,7 +1006,7 @@ async function handleSubmitIntent() {
     await loadInspectedEpoch(snap.mode === "single" ? snap.epochId : state.inspectedEpochId);
     await loadSchedules();
   } catch (err) {
-    setBanner(`Submission failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", snap.accountGen);
+    setBanner(zamaErrText("Submission failed", err), "err", snap.accountGen);
   } finally {
     setBusy(false);
   }
@@ -1075,7 +1089,7 @@ async function handleFinalizeEpoch() {
       acctGen
     );
   } catch (err) {
-    setBanner(`finalizeEpoch failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", acctGen);
+    setBanner(zamaErrText("finalizeEpoch failed", err), "err", acctGen);
   } finally {
     setBusy(false);
   }
@@ -1339,7 +1353,7 @@ async function handleUserDecrypt() {
     setBanner("Authorized EIP-712 decryption succeeded via live Zama KMS!", "ok", reqAcctGen);
   } catch (err) {
     if (reqDecSeq !== state.decryptSeq || reqReceiptSeq !== state.receiptSeq) return;
-    setBanner(`ACL / Decryption rejected by Zama KMS: ${err?.shortMessage || err?.message || "unknown error"}`, "err", reqAcctGen);
+    setBanner(zamaErrText("ACL / Decryption rejected by Zama KMS", err), "err", reqAcctGen);
   } finally {
     setBusy(false);
   }
@@ -1755,7 +1769,7 @@ async function loadSchedules() {
           }
           setBanner(`Schedule #${sid} credited escrow decrypted via live Zama KMS.`, "ok", acctGen);
         } catch (err) {
-          setBanner(`Schedule decrypt failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", acctGen);
+          setBanner(zamaErrText("Schedule decrypt failed", err), "err", acctGen);
         } finally {
           setBusy(false);
         }
@@ -2570,10 +2584,13 @@ async function bootstrap() {
   }, 15_000);
 
   const hasAccount = await walletRestorePromise;
-  if (hasAccount && state.account) {
+  // Check state.account, not hasAccount: CONNECT may have been clicked before the wiring check finished, and its
+  // readiness text and schedule buttons were then rendered as locked
+  if (state.account) {
+    const accountArrivedLate = walletRestoredLate || !hasAccount;
     const tasks = [refreshWalletReadiness()];
-    if (walletRestoredLate) tasks.push(loadInspectedEpoch(state.inspectedEpochId, { quiet: true }));
-    if (walletRestoredLate || (state.wiringVerified && !schedulesSawVerified)) tasks.push(loadSchedules());
+    if (accountArrivedLate) tasks.push(loadInspectedEpoch(state.inspectedEpochId, { quiet: true }));
+    if (accountArrivedLate || (state.wiringVerified && !schedulesSawVerified)) tasks.push(loadSchedules());
     await Promise.all(tasks);
   }
 }
