@@ -77,7 +77,11 @@ const state = {
   inspectedEpochId: 1,
   inspectedEpoch: null,
   inspectedLoading: false,
+  inspectedPosition: null,
   lookupScheduleId: null,
+  schedSeq: 0,
+  schedKey: null,
+  schedFailed: false,
   mode: "single",
   side: "buy",
   busy: false,
@@ -185,7 +189,9 @@ function setBusy(flag) {
       el.disabled = true;
     }
   }
-  document.querySelectorAll("[data-mode], [data-side], [data-bnb-eq]").forEach((b) => {
+  document
+    .querySelectorAll("[data-mode], [data-side], [data-bnb-eq], [data-drip-id], [data-cancel-id], [data-decrypt-sched-id]")
+    .forEach((b) => {
     b.disabled = Boolean(flag);
   });
   if (!flag) {
@@ -293,6 +299,11 @@ function canWriteOnChain() {
   return Boolean(state.account && state.deploy && state.wiringVerified && !state.busy);
 }
 
+// Wallet connected & wiring verified, regardless of an in-flight action: decides whether schedule buttons exist at all
+function hasVerifiedWallet() {
+  return Boolean(state.account && state.deploy && state.wiringVerified);
+}
+
 function canRevokePinned() {
   // Always permit revoking the independently pinned release Vault even if wiring/manifest check failed (Web H-01)
   return Boolean(state.account && !state.busy);
@@ -324,6 +335,8 @@ async function connectWallet() {
     if (!nextAcc) return;
     bindWalletAccount(nextAcc);
     await refreshWalletReadiness();
+    await loadInspectedEpoch(state.inspectedEpochId, { quiet: true });
+    await loadSchedules();
     setBanner(["Wallet connected on BSC Testnet (Chain 97): ", { mono: shortHex(nextAcc, 10, 8) }], "ok", state.accountGen);
   } catch (err) {
     setBanner(`Wallet connection error: ${err?.shortMessage || err?.message || "unknown error"}`, "err", state.accountGen);
@@ -347,6 +360,12 @@ function bindWalletAccount(addr) {
   // Immediately clear any previously decrypted plaintext receipts & status banners on identity switch (Web M-01, L-02)
   clearReceiptOutput();
   clearBanner();
+  state.inspectedPosition = null;
+  if ($("btn-claim-epoch")) $("btn-claim-epoch").textContent = "3. CLAIM / REFUND";
+  document.querySelectorAll("[data-sched-dec-slot]").forEach((s) => {
+    s.textContent = "";
+    s.classList.add("hidden");
+  });
 
   const btn = $("btn-connect");
   if (btn) btn.textContent = normalized ? shortHex(normalized, 6, 4) : "Connect Wallet";
@@ -876,6 +895,10 @@ async function handleSubmitIntent() {
     });
 
     if (snap.mode === "single") {
+      // Preflight, permit signature and proof can outlast the 90s window: stop here instead of sending a tx that reverts
+      if (chainNowSec() >= snap.closesAt) {
+        throw new Error(`Epoch #${snap.epochId} window elapsed while encrypting. Close it, then submit again to Epoch #${snap.epochId + 1}.`);
+      }
       const rec = await sendTx(
         `Submitting encrypted ${snap.side.toUpperCase()} slice to Epoch #${snap.epochId}`,
         {
@@ -925,7 +948,8 @@ async function handleSubmitIntent() {
     }
 
     await refreshChainState();
-    await loadInspectedEpoch(state.inspectedEpochId);
+    // Show the epoch that was just joined, so CLOSE / FINALIZE / CLAIM act on it
+    await loadInspectedEpoch(snap.mode === "single" ? snap.epochId : state.inspectedEpochId);
     await loadSchedules();
   } catch (err) {
     setBanner(`Submission failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", snap.accountGen);
@@ -1202,9 +1226,8 @@ async function handleLoadReceiptHandles() {
 
 async function handleUserDecrypt() {
   if (!canWriteOnChain()) return;
-  if (!state.lastReceiptHandles || !state.lastReceiptHandles.initialized) {
-    await handleLoadReceiptHandles();
-  }
+  // Always re-read: a position claimed since the last read has new receipt handles
+  await handleLoadReceiptHandles();
   const h = state.lastReceiptHandles;
   if (!h || !h.initialized) {
     setBanner("No position found for that trader and epoch.", "err", state.accountGen);
@@ -1354,7 +1377,12 @@ function updateEpochActionButtons() {
     );
   }
   if (btnFin) btnFin.disabled = status !== 1;
-  if (btnClaim) btnClaim.disabled = status !== 2 && status !== 3;
+  if (btnClaim) {
+    const settled = status === 2 || status === 3;
+    const pos = state.inspectedPosition;
+    btnClaim.disabled = !settled || !pos?.initialized || pos.claimed;
+    btnClaim.textContent = settled && pos?.claimed ? "3. ALREADY CLAIMED" : settled && pos && !pos.initialized ? "3. NOTHING TO CLAIM" : "3. CLAIM / REFUND";
+  }
   if (btnAbort) {
     btnAbort.disabled = !(kmsTimedOut || staleOracleAbortable);
     btnAbort.textContent = kmsTimedOut
@@ -1367,6 +1395,8 @@ function updateEpochActionButtons() {
 
 function clearEpochInspectorDisplay(label = "Loading…") {
   state.inspectedEpoch = null;
+  state.inspectedPosition = null;
+  if ($("btn-claim-epoch")) $("btn-claim-epoch").textContent = "3. CLAIM / REFUND";
   if ($("ep-status")) $("ep-status").textContent = label;
   ["ep-subs", "ep-price", "ep-quorum", "ep-net-wbnb", "ep-net-usdc", "ep-h-buy", "ep-h-sell", "ep-h-pub"].forEach((id) => {
     if ($(id)) $(id).textContent = "—";
@@ -1374,16 +1404,19 @@ function clearEpochInspectorDisplay(label = "Loading…") {
   updateEpochActionButtons();
 }
 
-async function loadInspectedEpoch(epochId) {
+async function loadInspectedEpoch(epochId, { quiet = false } = {}) {
   if (!state.deploy) return;
   const seq = ++state.epochLoadSeq;
   const parsed = Math.max(1, Math.floor(Number(epochId) || 1));
+  const reqAcct = state.account;
   state.inspectedEpochId = parsed;
-  state.inspectedLoading = true;
-  if ($("inspect-epoch-id")) $("inspect-epoch-id").value = String(parsed);
+  if (!quiet) {
+    state.inspectedLoading = true;
+    if ($("inspect-epoch-id")) $("inspect-epoch-id").value = String(parsed);
 
-  // Clear stale metadata while loading (closes Web L1)
-  clearEpochInspectorDisplay("Loading…");
+    // Clear stale metadata while loading (closes Web L1)
+    clearEpochInspectorDisplay("Loading…");
+  }
 
   document.querySelectorAll("[data-jump-ep]").forEach((b) => {
     b.classList.toggle("active", Number(b.dataset.jumpEp) === parsed);
@@ -1395,7 +1428,7 @@ async function loadInspectedEpoch(epochId) {
   }
 
   try {
-    const [sum, ciph] = await Promise.all([
+    const [sum, ciph, pos] = await Promise.all([
       state.publicClient.readContract({
         address: PINNED_RELEASE.vault,
         abi: VAULT_ABI,
@@ -1408,10 +1441,20 @@ async function loadInspectedEpoch(epochId) {
         functionName: "getEpochCiphertexts",
         args: [BigInt(parsed)],
       }),
+      reqAcct
+        ? state.publicClient.readContract({
+            address: PINNED_RELEASE.vault,
+            abi: VAULT_ABI,
+            functionName: "getPositionHandles",
+            args: [BigInt(parsed), reqAcct],
+          })
+        : null,
     ]);
 
     if (seq !== state.epochLoadSeq) return;
     state.inspectedLoading = false;
+    state.inspectedPosition =
+      pos && state.account && eqAddr(state.account, reqAcct) ? { initialized: Boolean(pos[0]), claimed: Boolean(pos[1]) } : null;
 
     const openedAt = Number(sum[1]);
     if (openedAt === 0) {
@@ -1468,6 +1511,7 @@ async function loadInspectedEpoch(epochId) {
     updateEpochActionButtons();
   } catch {
     if (seq !== state.epochLoadSeq) return;
+    if (quiet && state.inspectedEpoch) return; // keep the last good view on a transient RPC error
     state.inspectedLoading = false;
     clearEpochInspectorDisplay("RPC load failed");
   }
@@ -1495,6 +1539,7 @@ async function renderScheduleCard(id) {
   const elapsed = isCurrentEpochWindowElapsed();
   const due = active && state.currentEpochId >= nextEpochId && !elapsed;
   const isOwner = state.account && eqAddr(owner, state.account);
+  const lock = state.busy ? " disabled" : "";
 
   return {
     id,
@@ -1529,18 +1574,18 @@ async function renderScheduleCard(id) {
           </span>
           <div>
             ${
-              isOwner && canWriteOnChain()
-                ? `<button class="btn-micro mono" data-decrypt-sched-id="${id}" type="button">DECRYPT ESCROW</button>`
+              isOwner && hasVerifiedWallet()
+                ? `<button class="btn-micro mono" data-decrypt-sched-id="${id}" type="button"${lock}>DECRYPT ESCROW</button>`
                 : ""
             }
             ${
-              due && canWriteOnChain()
-                ? `<button class="btn-micro mono" data-drip-id="${id}" type="button">EXECUTE SLICE</button>`
+              due && hasVerifiedWallet()
+                ? `<button class="btn-micro mono" data-drip-id="${id}" type="button"${lock}>EXECUTE SLICE</button>`
                 : ""
             }
             ${
-              active && isOwner && canWriteOnChain()
-                ? `<button class="btn-micro mono" data-cancel-id="${id}" type="button">CANCEL</button>`
+              active && isOwner && hasVerifiedWallet()
+                ? `<button class="btn-micro mono" data-cancel-id="${id}" type="button"${lock}>CANCEL</button>`
                 : ""
             }
           </div>
@@ -1551,9 +1596,21 @@ async function renderScheduleCard(id) {
   };
 }
 
+// Card status depends on the current epoch and on whether its window elapsed, so either change needs a re-render
+function scheduleEpochKey() {
+  return `${state.currentEpochId}:${isCurrentEpochWindowElapsed()}`;
+}
+
+function escrowKey(h) {
+  return h ? `${state.accountGen}:${h.remainingBuyUsdc}:${h.remainingSellWbnb}` : "";
+}
+
 async function loadSchedules() {
   const wrap = $("schedules-list");
   if (!wrap || !state.deploy) return;
+  const seq = ++state.schedSeq;
+  state.schedKey = scheduleEpochKey();
+  state.schedFailed = false;
   try {
     const nextId = Number(
       await state.publicClient.readContract({
@@ -1562,6 +1619,7 @@ async function loadSchedules() {
         functionName: "nextScheduleId",
       })
     );
+    if (seq !== state.schedSeq) return;
     const total = Math.max(0, nextId - 1);
     const badge = $("schedule-count-badge");
 
@@ -1596,6 +1654,7 @@ async function loadSchedules() {
     }
 
     const rendered = await Promise.all(ids.map((id) => renderScheduleCard(id)));
+    if (seq !== state.schedSeq) return;
     const handlesById = new Map(rendered.map((r) => [String(r.id), r.handles]));
     const activeCount = rendered.filter((r) => r.active).length;
 
@@ -1607,7 +1666,20 @@ async function loadSchedules() {
       badge.className = activeCount > 0 ? "dsp-tag tag-ok mono" : "dsp-tag tag-warn mono";
     }
 
+    // Keep an already decrypted escrow line across live re-renders while its handles and viewer are unchanged
+    const shownEscrow = [...wrap.querySelectorAll("[data-sched-dec-slot]:not(.hidden)")].map((s) => ({
+      id: s.dataset.schedDecSlot,
+      key: s.dataset.escrowKey,
+      text: s.textContent,
+    }));
     wrap.innerHTML = rendered.map((r) => r.html).join("");
+    for (const s of shownEscrow) {
+      const slot = wrap.querySelector(`[data-sched-dec-slot="${s.id}"]`);
+      if (!slot || s.key !== escrowKey(handlesById.get(s.id))) continue;
+      slot.textContent = s.text;
+      slot.dataset.escrowKey = s.key;
+      slot.classList.remove("hidden");
+    }
 
     // Owner-authorized schedule escrow decrypt (closes Web L-05)
     wrap.querySelectorAll("[data-decrypt-sched-id]").forEach((btn) => {
@@ -1639,6 +1711,7 @@ async function loadSchedules() {
               BigInt(vals[h.remainingSellWbnb]),
               4
             )} cWBNB`;
+            slot.dataset.escrowKey = escrowKey(h);
             slot.classList.remove("hidden");
           }
           setBanner(`Schedule #${sid} credited escrow decrypted via live Zama KMS.`, "ok", acctGen);
@@ -1707,6 +1780,8 @@ async function loadSchedules() {
       });
     });
   } catch (err) {
+    if (seq !== state.schedSeq) return;
+    state.schedFailed = true;
     wrap.textContent = "";
     const empty = document.createElement("div");
     empty.className = "sched-empty mono";
@@ -1907,6 +1982,7 @@ function updateCountdown() {
   el.textContent = rem > 0 ? `${rem}s` : "ELAPSED";
   updateComposerUI();
   updateEpochActionButtons();
+  if (state.schedKey !== null && state.schedKey !== scheduleEpochKey()) loadSchedules();
 }
 
 function isValidProofShape(p) {
@@ -2351,6 +2427,7 @@ function wireEvents() {
     window.ethereum.on("accountsChanged", async (accs) => {
       bindWalletAccount(accs?.[0] || null);
       await refreshWalletReadiness();
+      await loadInspectedEpoch(state.inspectedEpochId, { quiet: true });
       await loadSchedules();
     });
     window.ethereum.on("chainChanged", async () => {
@@ -2398,7 +2475,12 @@ async function bootstrap() {
     }
     await loadSchedules();
     setInterval(updateCountdown, 1000);
-    setInterval(refreshChainState, 15_000);
+    setInterval(async () => {
+      await refreshChainState();
+      if (state.busy) return;
+      if (!state.inspectedLoading) await loadInspectedEpoch(state.inspectedEpochId, { quiet: true });
+      if (state.schedFailed) await loadSchedules();
+    }, 15_000);
   }
 
   if (window.ethereum) {
@@ -2408,6 +2490,7 @@ async function bootstrap() {
       if (accs?.[0]) {
         bindWalletAccount(accs[0]);
         await refreshWalletReadiness();
+        await loadInspectedEpoch(state.inspectedEpochId, { quiet: true });
         await loadSchedules();
       }
     } catch {

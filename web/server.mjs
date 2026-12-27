@@ -20,6 +20,10 @@ const MIME = {
   ".txt": "text/plain; charset=utf-8",
 };
 
+// The Zama SDK downloads the FHE public key and CRS from this bucket (see relayer.testnet.zama.org/v2/keyurl).
+// Without it every browser encryption fails. `data:` is only used by the SDK to feature-detect fetch(data:).
+const ZAMA_KEY_BUCKET = "https://zama-mpc-testnet-public-efd88e2b.s3.eu-west-1.amazonaws.com";
+
 const CSP = [
   "default-src 'self'",
   "script-src 'self' 'wasm-unsafe-eval'",
@@ -27,7 +31,7 @@ const CSP = [
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' https://fonts.gstatic.com",
   "img-src 'self' data:",
-  "connect-src 'self' https://*.bnbchain.org https://data-seed-prebsc-1-s1.bnbchain.org:8545 https://*.publicnode.com https://*.zama.org https://*.zama.ai https://testnet.bscscan.com https://repo.sourcify.dev",
+  `connect-src 'self' data: https://*.bnbchain.org https://data-seed-prebsc-1-s1.bnbchain.org:8545 https://*.publicnode.com https://*.zama.org https://*.zama.ai ${ZAMA_KEY_BUCKET} https://testnet.bscscan.com https://repo.sourcify.dev`,
   "frame-ancestors 'none'",
   "base-uri 'self'",
   "object-src 'none'",
