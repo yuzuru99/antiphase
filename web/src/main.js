@@ -1507,7 +1507,7 @@ async function renderScheduleCard(id) {
           <span class="sched-owner">${addrLinkHtml(owner)}</span>
         </div>
         <div class="sched-meta">
-          <span>EPOCH ${execSlices}/${totalSlices} (${pct}% COMPLETE)</span>
+          <span title="Counts slices dripped into epochs; slices in aborted epochs refund 100% via claim()">DRIPPED ${execSlices}/${totalSlices} (${pct}%)</span>
           <span>NEXT: EP #${nextEpochId}</span>
         </div>
         <div class="sched-bar-track">
