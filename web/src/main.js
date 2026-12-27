@@ -1500,7 +1500,7 @@ async function loadInspectedEpoch(epochId, { quiet = false } = {}) {
     $("ep-net-wbnb").textContent =
       ep.status === 2 ? `${fmtE6(ep.clearedNetWbnb, 6)} cWBNB` : ep.status === 3 ? "0 (Masked Abort)" : "Encrypted";
     $("ep-net-usdc").textContent =
-      ep.status === 2 ? `${fmtE6(ep.clearedNetUsdc, 2)} cUSDC` : ep.status === 3 ? "0 (Masked Abort)" : "Encrypted";
+      ep.status === 2 ? `${fmtE6(ep.clearedNetUsdc, 6)} cUSDC` : ep.status === 3 ? "0 (Masked Abort)" : "Encrypted";
 
     $("ep-h-buy").textContent = shortHex(ciph[0], 14, 10);
     $("ep-h-sell").textContent = shortHex(ciph[1], 14, 10);
@@ -2341,7 +2341,8 @@ function wireEvents() {
       const bnbE6 = parseUnits6(btn.dataset.bnbEq);
       if (state.side === "buy" && state.oracleStatus === "live" && state.priceE6 > 0n) {
         const usdE6 = (bnbE6 * state.priceE6) / 1_000_000n;
-        $("input-amount").value = fmtE6(usdE6, 2).replaceAll(",", "");
+        // Full 6 decimals: a rounded amount leaves a residual that the Reserve has to fill
+        $("input-amount").value = fmtE6(usdE6, 6).replaceAll(",", "");
       } else if (state.side === "sell") {
         $("input-amount").value = fmtE6(bnbE6, 2).replaceAll(",", "");
       }
@@ -2368,7 +2369,7 @@ function wireEvents() {
       state.side = btn.dataset.side;
       document.querySelectorAll("[data-side]").forEach((b) => b.classList.toggle("active", b === btn));
       if (state.side === "buy" && state.oracleStatus === "live" && state.priceE6 > 0n) {
-        $("input-amount").value = fmtE6(state.priceE6, 2).replaceAll(",", "");
+        $("input-amount").value = fmtE6(state.priceE6, 6).replaceAll(",", "");
       }
       if (state.side === "sell") $("input-amount").value = "1.00";
       updateComposerUI();
