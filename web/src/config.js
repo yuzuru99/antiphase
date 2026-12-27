@@ -65,6 +65,30 @@ export const RESERVE_ABI = parseAbi([
   "function withdrawDelay() external view returns (uint48)",
 ]);
 
+// Custom errors, so a refused transaction can be explained before the wallet opens
+export const ERROR_ABI = parseAbi([
+  "error AlreadyClaimed(uint256 epochId, address trader)",
+  "error DecryptTimeoutNotReached(uint256 epochId, uint48 unlockAt)",
+  "error EpochNotDecrypting(uint256 epochId)",
+  "error EpochNotOpen(uint256 epochId)",
+  "error EpochNotSettled(uint256 epochId)",
+  "error EpochStillOpen(uint256 epochId, uint48 closesAt)",
+  "error EpochSubmissionWindowClosed(uint256 epochId, uint48 closesAt)",
+  "error InsufficientReserveUsdc(uint64 required, uint64 available)",
+  "error InsufficientReserveWbnb(uint64 required, uint64 available)",
+  "error InvalidEpoch(uint256 epochId)",
+  "error InvalidOraclePrice()",
+  "error InvalidSliceCount(uint16 totalSlices)",
+  "error InvalidStartEpoch(uint256 startEpochId, uint256 currentEpochId)",
+  "error NoPositionInEpoch(uint256 epochId, address trader)",
+  "error NotScheduleOwner(uint256 scheduleId)",
+  "error OracleIsLive()",
+  "error OracleNotLive()",
+  "error ScheduleNotActive(uint256 scheduleId)",
+  "error SliceNotDueYet(uint256 scheduleId, uint256 nextEpochId, uint256 currentEpochId)",
+  "error StaleOraclePrice(uint256 updatedAt, uint256 maxStaleness)",
+]);
+
 export const VAULT_ABI = parseAbi([
   "function owner() external view returns (address)",
   "function cUSDC() external view returns (address)",

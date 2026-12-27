@@ -12,6 +12,7 @@ import {
   BSC_TESTNET_HEX,
   BSC_TESTNET_RPC,
   BSC_TESTNET_BACKUP_RPCS,
+  ERROR_ABI,
   BSCSCAN_BASE,
   SOURCIFY_REPO_BASE,
   PINNED_RELEASE,
@@ -45,6 +46,7 @@ function makePublicClient(urls) {
   return createPublicClient({
     chain: viemBscTestnet,
     batch: { multicall: { wait: 16 } },
+    pollingInterval: 1_000, // blocks take under a second; the 4s default wastes part of the 90s window
     transport: fallback(
       urls.map((url) => http(url, { batch: { wait: 16 }, timeout: 3_500, retryCount: 0 })),
       { retryCount: 1, retryDelay: 200 }
@@ -87,10 +89,15 @@ const state = {
   schedKey: null,
   schedFailed: false,
   mode: "single",
+  modePicked: false,
   side: "buy",
   lastSide: null,
   amountTouched: false,
   amountPct: null,
+  walletAsk: null, // the open wallet prompt: { text, since, stop }
+  sentIn: new Map(), // epochId -> { count, real }: what this session sent, to tell own orders from other wallets'
+  oldOrderIds: [],
+  oldScanned: false,
   guide: null,
   guideSeq: 0,
   guidePending: false,
@@ -101,6 +108,7 @@ const state = {
   balHidden: false,
   balUpdating: false,
   busy: false,
+  connecting: false,
   epochLoadSeq: 0,
   receiptSeq: 0,
   decryptSeq: 0,
@@ -131,15 +139,68 @@ function isZamaNotReady(err) {
   return false;
 }
 
-function zamaErrText(prefix, err) {
-  for (let e = err; e; e = e.cause) {
-    if (e.code === 4001 || /user (rejected|denied)/i.test(`${e.message || ""} ${e.details || ""}`)) {
-      return "You declined the request in your wallet, so nothing was sent. Click again when you are ready.";
-    }
+const REVERT_TEXT = {
+  AlreadyClaimed: "You already collected this epoch.",
+  DecryptTimeoutNotReached: "This epoch can only be cancelled one hour after it was closed.",
+  EpochNotDecrypting: "This epoch is no longer waiting for decryption. Someone may have settled it already.",
+  EpochNotOpen: "This epoch is already closed. Someone may have closed it just before you.",
+  EpochNotSettled: "This epoch is not settled yet.",
+  EpochStillOpen: "This epoch is still open. Wait for the timer to end.",
+  EpochSubmissionWindowClosed: "The epoch ended before your order could be sent. Open a new epoch and submit again.",
+  InsufficientReserveUsdc: "The reserve does not hold enough cUSDC to settle this epoch.",
+  InsufficientReserveWbnb: "The reserve does not hold enough cWBNB to settle this epoch.",
+  InvalidEpoch: "That epoch does not exist.",
+  InvalidOraclePrice: "The BNB price feed is not usable right now.",
+  NoPositionInEpoch: "This wallet has no order in that epoch.",
+  NotScheduleOwner: "Only the owner of this schedule can do that.",
+  OracleNotLive: "The BNB price feed is too old right now, so this cannot settle.",
+  OracleIsLive: "The BNB price feed is live again, so the epoch can be closed normally.",
+  ScheduleNotActive: "This schedule is finished or cancelled.",
+  SliceNotDueYet: "This schedule already ran in this epoch. Its next slice is for a later epoch.",
+  StaleOraclePrice: "The BNB price feed is too old right now, so this cannot settle.",
+};
+
+function errChain(err) {
+  const list = [];
+  for (let e = err; e && list.length < 12; e = e.cause) list.push(e);
+  return list;
+}
+
+/** One place that turns wallet, RPC, contract and Zama errors into a sentence with a next step. */
+function errText(prefix, err) {
+  const chain = errChain(err);
+  const text = chain.map((e) => `${e.shortMessage || ""} ${e.message || ""} ${e.details || ""}`).join(" ");
+  if (chain.some((e) => e.code === "STOPPED")) {
+    return "Stopped waiting. If the request is still open in your wallet, reject it there. If you approve it later, this page picks it up.";
   }
-  return isZamaNotReady(err)
-    ? "Zama gateway has not synced this ciphertext yet (testnet delay, not a refusal). Wait about a minute, then click again."
-    : `${prefix}: ${err?.shortMessage || err?.message || "unknown error"}`;
+  if (chain.some((e) => e.code === 4001) || /user (rejected|denied|declined)/i.test(text)) {
+    return "You declined the request in your wallet, so nothing was sent. Click again when you are ready.";
+  }
+  if (chain.some((e) => e.code === -32002) || /already pending/i.test(text)) {
+    return "Your wallet already has a request waiting. Open the wallet and answer that one first.";
+  }
+  if (/insufficient funds|exceeds the balance of the account/i.test(text)) {
+    return "Your wallet does not have enough tBNB to pay for gas.";
+  }
+  if (isZamaNotReady(err)) {
+    return "Zama gateway has not synced this ciphertext yet (testnet delay, not a refusal). Wait about a minute, then click again.";
+  }
+  // Our own checks already read as a full sentence
+  if (err?.name === "Error" && !err.shortMessage && !err.cause && err.code === undefined) return err.message;
+  const revert = chain.find((e) => e.data?.errorName)?.data.errorName;
+  if (REVERT_TEXT[revert]) return REVERT_TEXT[revert];
+  if (chain.some((e) => e.name === "WaitForTransactionReceiptTimeoutError")) {
+    return "The transaction was sent but is not confirmed after 3 minutes. Check it on BscScan before trying again.";
+  }
+  return `${prefix}: ${err?.shortMessage || err?.message || "unknown error"}`;
+}
+
+/** Shows the error, then re-reads the chain: the usual cause is that someone else acted first. */
+function reportError(prefix, err, gen) {
+  setBanner(errText(prefix, err), "err", gen);
+  refreshChainState().then(() => {
+    if (!state.inspectedLoading) loadInspectedEpoch(state.inspectedEpochId, { quiet: true });
+  });
 }
 
 function clearBanner() {
@@ -229,10 +290,10 @@ function setBusy(flag) {
     .forEach((b) => {
     b.disabled = Boolean(flag);
   });
-  if (!flag) {
+  if (flag) updateEpochActionButtons(); // lock them now, not at the next tick
+  else {
     syncWalletActionStates();
     updateComposerUI();
-    updateEpochActionButtons();
     applyDefaultAmount(); // the price may have moved while an action was running
     applyPercent(); // and the balance may have changed
     if (state.account) refreshGuide();
@@ -370,18 +431,20 @@ async function addBscTestnet() {
   const urls = [...alive, ...order.filter((u) => !alive.includes(u))].slice(0, 3);
   for (let i = 0; i < urls.length; i++) {
     try {
-      await window.ethereum.request({
-        method: "wallet_addEthereumChain",
-        params: [
-          {
-            chainId: BSC_TESTNET_HEX,
-            chainName: "BNB Smart Chain Testnet",
-            nativeCurrency: { name: "tBNB", symbol: "tBNB", decimals: 18 },
-            rpcUrls: [...urls.slice(i), ...urls.slice(0, i)],
-            blockExplorerUrls: [BSCSCAN_BASE],
-          },
-        ],
-      });
+      await askWallet("Add BSC Testnet to the wallet. Nothing is sent.", () =>
+        window.ethereum.request({
+          method: "wallet_addEthereumChain",
+          params: [
+            {
+              chainId: BSC_TESTNET_HEX,
+              chainName: "BNB Smart Chain Testnet",
+              nativeCurrency: { name: "tBNB", symbol: "tBNB", decimals: 18 },
+              rpcUrls: [...urls.slice(i), ...urls.slice(0, i)],
+              blockExplorerUrls: [BSCSCAN_BASE],
+            },
+          ],
+        })
+      );
       return;
     } catch (err) {
       // Brave reports a failed RPC check with code 4001 too, in the phone's language, but always names the method
@@ -401,16 +464,17 @@ async function ensureBscTestnet() {
   if ((await readWalletChainId()) === BSC_TESTNET_CHAIN_ID) return;
 
   try {
-    await window.ethereum.request({
-      method: "wallet_switchEthereumChain",
-      params: [{ chainId: BSC_TESTNET_HEX }],
-    });
+    await askWallet("Switch the wallet to BSC Testnet. Nothing is sent.", () =>
+      window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: BSC_TESTNET_HEX }] })
+    );
   } catch (err) {
     if (!isUnknownChainError(err)) throw err;
     await addBscTestnet();
     // Some wallets add the network without switching to it
     if ((await readWalletChainId()) !== BSC_TESTNET_CHAIN_ID) {
-      await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: BSC_TESTNET_HEX }] });
+      await askWallet("Switch the wallet to BSC Testnet. Nothing is sent.", () =>
+        window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: BSC_TESTNET_HEX }] })
+      );
     }
   }
 
@@ -422,17 +486,17 @@ async function ensureBscTestnet() {
 }
 
 function canWriteOnChain() {
-  return Boolean(state.account && state.deploy && state.wiringVerified && !state.busy);
+  return hasVerifiedWallet() && !state.busy;
 }
 
-// Wallet connected & wiring verified, regardless of an in-flight action: decides whether schedule buttons exist at all
+// Wallet connected on BSC Testnet & wiring verified, regardless of an in-flight action: decides whether schedule buttons exist at all
 function hasVerifiedWallet() {
-  return Boolean(state.account && state.deploy && state.wiringVerified);
+  return Boolean(state.account && state.deploy && state.wiringVerified && state.walletChainId === BSC_TESTNET_CHAIN_ID);
 }
 
 function canRevokePinned() {
   // Always permit revoking the independently pinned release Vault even if wiring/manifest check failed (Web H-01)
-  return Boolean(state.account && !state.busy);
+  return Boolean(state.account && state.walletChainId === BSC_TESTNET_CHAIN_ID && !state.busy);
 }
 
 function syncWalletActionStates() {
@@ -454,9 +518,13 @@ function syncWalletActionStates() {
 }
 
 async function connectWallet() {
+  if (state.connecting || state.busy) return;
+  state.connecting = true;
   try {
-    if (!window.ethereum) throw new Error("No EVM wallet detected (install MetaMask, Rabby, or OKX Wallet).");
-    const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+    if (!window.ethereum) throw new Error("No wallet found in this browser. Install MetaMask or Rabby, or open this page inside your wallet app.");
+    const accounts = await askWallet("Let this site see your address. Nothing is sent.", () =>
+      window.ethereum.request({ method: "eth_requestAccounts" })
+    );
     const nextAcc = accounts?.[0];
     if (!nextAcc) return;
     // Connect first: a network problem then leaves the guide on SWITCH NETWORK instead of a dead end
@@ -475,11 +543,8 @@ async function connectWallet() {
       loadSchedules(),
     ]);
     if (networkError) {
-      const declined = networkError.code === 4001;
       setBanner(
-        `Wallet connected, but it is not on BSC Testnet yet. ${
-          declined ? "You declined the network request. Press SWITCH NETWORK to try again." : networkError.message || ""
-        }`,
+        `Wallet connected, but it is not on BSC Testnet yet. ${errText("Could not switch network", networkError)}`,
         "err",
         state.accountGen
       );
@@ -487,7 +552,10 @@ async function connectWallet() {
     }
     setBanner(["Wallet connected on BSC Testnet (Chain 97): ", { mono: shortHex(nextAcc, 10, 8) }], "ok", state.accountGen);
   } catch (err) {
-    setBanner(`Wallet connection error: ${err?.shortMessage || err?.message || "unknown error"}`, "err", state.accountGen);
+    setBanner(errText("Wallet connection error", err), "err", state.accountGen);
+  } finally {
+    state.connecting = false;
+    renderGuide();
   }
 }
 
@@ -498,6 +566,7 @@ function bindWalletAccount(addr) {
   state.account = normalized;
   state.zamaSdk = null;
   resetGuide();
+  state.sentIn = loadSent();
   state.walletClient = normalized
     ? createWalletClient({
         account: normalized,
@@ -653,7 +722,10 @@ async function checkOperatorsAndUniformBalances(snap) {
   } else {
     setBanner("Running side-independent balance preflight (both tokens decrypted uniformly; no gas)…", "info", snap.accountGen);
     [balUsdc, balWbnb] = await decryptBalances(hUsdc, hWbnb);
+    // The signature is given, so show the balance too instead of asking again later
+    if (snap.accountGen === state.accountGen) state.bal = { usdc: balUsdc, wbnb: balWbnb, hUsdc, hWbnb };
   }
+  if (snap.pct !== null) snap.resolvePercent(balUsdc, balWbnb);
 
   // Local-only comparison after uniform network traffic completes (omit decrypted balances from persistent banner)
   if (snap.totalBuyNeed > 0n && balUsdc < snap.totalBuyNeed) {
@@ -664,17 +736,78 @@ async function checkOperatorsAndUniformBalances(snap) {
   }
 }
 
+/**
+ * Every wallet prompt goes through here: the guide says what it is for, and the user can stop waiting for a wallet that
+ * never answers (common on phones), instead of leaving the page locked.
+ */
+async function askWallet(text, request) {
+  let stopped = false;
+  let stop;
+  const stopPromise = new Promise((_, reject) => {
+    stop = () => {
+      stopped = true;
+      reject(Object.assign(new Error("Stopped waiting for the wallet"), { code: "STOPPED" }));
+    };
+  });
+  const answer = Promise.resolve().then(request);
+  answer.then(
+    () => {
+      if (!stopped) return;
+      setBanner("Your wallet approved the earlier request after all. Updating…", "info");
+      setTimeout(() => refreshChainState().then(() => refreshGuide()), 3_000);
+    },
+    () => {}
+  );
+  const ask = { text, since: Date.now(), stop };
+  state.walletAsk = ask;
+  renderGuide();
+  try {
+    return await Promise.race([answer, stopPromise]);
+  } finally {
+    if (state.walletAsk === ask) state.walletAsk = null;
+    renderGuide();
+  }
+}
+
+/** Runs the call without sending it. A transaction that would fail is explained here and never reaches the wallet. */
+async function simulateFirst(params) {
+  for (let i = 0; ; i++) {
+    try {
+      await state.publicClient.simulateContract({ ...params, abi: [...params.abi, ...ERROR_ABI], account: state.account });
+      return;
+    } catch (err) {
+      // An RPC problem says nothing about the transaction: let the wallet decide
+      if (!errChain(err).some((e) => e.name === "ContractFunctionRevertedError")) return;
+      if (i >= 3) throw err; // retried because a node can lag behind the previous step
+      await new Promise((r) => setTimeout(r, 900));
+    }
+  }
+}
+
+/** One free signature per visit covers the balance, receipts and schedule escrow. */
+async function ensurePermit(sdk) {
+  const scope = [PINNED_RELEASE.cUSDC, PINNED_RELEASE.cWBNB, PINNED_RELEASE.vault];
+  if (await sdk.permits.hasPermit(scope)) return;
+  setBanner("Sign in your wallet to read your encrypted data. This is free and sends no transaction.", "info");
+  await askWallet("Free signature to read your own encrypted data. Not a transaction: no gas, nothing moves.", () =>
+    sdk.permits.grantPermit(scope)
+  );
+}
+
 async function sendTx(label, writeParams, expectedAccount = null, expectedGen = null) {
   await ensureBscTestnet();
   if (expectedAccount && (!state.account || !eqAddr(state.account, expectedAccount))) {
     throw new Error("Active wallet changed during preparation; action aborted for safety.");
   }
-  setBanner(`${label}: awaiting wallet signature…`, "info", expectedGen);
-  const hash = await state.walletClient.writeContract(writeParams);
-  setBanner([`${label}: submitted `, { tx: hash }, ", waiting for BSC Testnet confirmation…"], "info", expectedGen);
+  await simulateFirst(writeParams);
+  setBanner(`Confirm this transaction in your wallet: ${label}.`, "info", expectedGen);
+  const hash = await askWallet(`Transaction: ${label}.`, () => state.walletClient.writeContract(writeParams));
+  setBanner(["Sent: ", `${label} (`, { tx: hash }, "). Waiting for BSC Testnet to confirm…"], "info", expectedGen);
   const receipt = await state.publicClient.waitForTransactionReceipt({ hash, confirmations: 1 });
   if (receipt.status !== "success") {
-    throw new Error(`Transaction reverted on-chain (${hash})`);
+    throw new Error(
+      `The transaction failed on-chain (${shortHex(hash, 10, 8)}), most likely because someone else did the same step just before you. Only gas was spent.`
+    );
   }
   // Until a node at this block answers, the guide must not suggest a step based on older state
   if (receipt.blockNumber > state.minBlock) state.minBlock = receipt.blockNumber;
@@ -690,7 +823,7 @@ async function handleFaucetUsdc() {
   try {
     const amt = 2_000_000_000n;
     await sendTx(
-      "Step 1a (Mint 2,000 USDCMock)",
+      "step 1 of 3, mint 2,000 USDCMock",
       { address: PINNED_RELEASE.usdcMock, abi: ERC20_ABI, functionName: "mint", args: [acct, amt] },
       acct,
       acctGen
@@ -704,14 +837,14 @@ async function handleFaucetUsdc() {
     if (currentAllow !== amt) {
       // Exact amount-limited approval (also tightens any pre-existing large allowance — Web H-01)
       await sendTx(
-        "Step 1b (Set exact 2,000 USDCMock allowance to cUSDC wrapper)",
+        "step 2 of 3, allow the cUSDC wrapper to take 2,000 USDCMock",
         { address: PINNED_RELEASE.usdcMock, abi: ERC20_ABI, functionName: "approve", args: [PINNED_RELEASE.cUSDC, amt] },
         acct,
         acctGen
       );
     }
     const rec = await sendTx(
-      "Step 1c (Wrap 2,000 USDCMock → cUSDC)",
+      "step 3 of 3, wrap 2,000 USDCMock into cUSDC",
       { address: PINNED_RELEASE.cUSDC, abi: WRAPPER_ABI, functionName: "wrap", args: [acct, amt] },
       acct,
       acctGen
@@ -719,7 +852,7 @@ async function handleFaucetUsdc() {
     setBanner(["Minted & wrapped 2,000 cUSDC into your encrypted ERC-7984 balance (", { tx: rec.transactionHash }, ")."], "ok", acctGen);
     await refreshWalletReadiness();
   } catch (err) {
-    setBanner(`cUSDC Faucet failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", acctGen);
+    reportError("cUSDC Faucet failed", err, acctGen);
   } finally {
     setBusy(false);
   }
@@ -733,7 +866,7 @@ async function handleFaucetWbnb() {
   try {
     const amt = parseEther("5");
     await sendTx(
-      "Step 2a (Mint 5 WBNBMock)",
+      "step 1 of 3, mint 5 WBNBMock",
       { address: PINNED_RELEASE.wbnbMock, abi: ERC20_ABI, functionName: "mint", args: [acct, amt] },
       acct,
       acctGen
@@ -746,14 +879,14 @@ async function handleFaucetWbnb() {
     });
     if (currentAllow !== amt) {
       await sendTx(
-        "Step 2b (Set exact 5 WBNBMock allowance to cWBNB wrapper)",
+        "step 2 of 3, allow the cWBNB wrapper to take 5 WBNBMock",
         { address: PINNED_RELEASE.wbnbMock, abi: ERC20_ABI, functionName: "approve", args: [PINNED_RELEASE.cWBNB, amt] },
         acct,
         acctGen
       );
     }
     const rec = await sendTx(
-      "Step 2c (Wrap 5 WBNBMock → cWBNB)",
+      "step 3 of 3, wrap 5 WBNBMock into cWBNB",
       { address: PINNED_RELEASE.cWBNB, abi: WRAPPER_ABI, functionName: "wrap", args: [acct, amt] },
       acct,
       acctGen
@@ -761,7 +894,7 @@ async function handleFaucetWbnb() {
     setBanner(["Minted & wrapped 5.00 cWBNB into your encrypted ERC-7984 balance (", { tx: rec.transactionHash }, ")."], "ok", acctGen);
     await refreshWalletReadiness();
   } catch (err) {
-    setBanner(`cWBNB Faucet failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", acctGen);
+    reportError("cWBNB Faucet failed", err, acctGen);
   } finally {
     setBusy(false);
   }
@@ -777,22 +910,30 @@ async function handleApproveOperators() {
     const ok = await verifyOnChainWiring();
     if (!ok) throw new Error("Pinned on-chain contract wiring verification failed; operator approval aborted.");
     const expiry = chainNowSec() + THIRTY_DAYS_SEC;
-    await sendTx(
-      `Step 3a (Authorize pinned Vault ${PINNED_RELEASE.vault} on cUSDC for 30d)`,
-      { address: PINNED_RELEASE.cUSDC, abi: WRAPPER_ABI, functionName: "setOperator", args: [PINNED_RELEASE.vault, expiry] },
-      acct,
-      acctGen
+    const tokens = [
+      ["cUSDC", PINNED_RELEASE.cUSDC],
+      ["cWBNB", PINNED_RELEASE.cWBNB],
+    ];
+    const on = await Promise.all(
+      tokens.map(([, address]) =>
+        state.publicClient.readContract({ address, abi: WRAPPER_ABI, functionName: "isOperator", args: [acct, PINNED_RELEASE.vault] })
+      )
     );
-    const rec = await sendTx(
-      `Step 3b (Authorize pinned Vault ${PINNED_RELEASE.vault} on cWBNB for 30d)`,
-      { address: PINNED_RELEASE.cWBNB, abi: WRAPPER_ABI, functionName: "setOperator", args: [PINNED_RELEASE.vault, expiry] },
-      acct,
-      acctGen
-    );
+    // If only one half went through last time, ask for the missing half only. Otherwise set or renew both.
+    const todo = on[0] !== on[1] ? tokens.filter((_, i) => !on[i]) : tokens;
+    let rec;
+    for (const [i, [name, address]] of todo.entries()) {
+      rec = await sendTx(
+        `step ${i + 1} of ${todo.length}, let the vault ${shortHex(PINNED_RELEASE.vault)} use your ${name} for 30 days`,
+        { address, abi: WRAPPER_ABI, functionName: "setOperator", args: [PINNED_RELEASE.vault, expiry] },
+        acct,
+        acctGen
+      );
+    }
     setBanner(["Pinned AntiphaseVault authorized for 30 days on both cUSDC & cWBNB (", { tx: rec.transactionHash }, ")."], "ok", acctGen);
     await refreshWalletReadiness();
   } catch (err) {
-    setBanner(`Operator authorization failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", acctGen);
+    reportError("Operator authorization failed", err, acctGen);
   } finally {
     setBusy(false);
   }
@@ -805,13 +946,13 @@ async function handleRevokeOperators() {
   setBusy(true);
   try {
     await sendTx(
-      `Revoking pinned Vault ${PINNED_RELEASE.vault} on cUSDC`,
+      `step 1 of 2, remove the vault ${shortHex(PINNED_RELEASE.vault)} from your cUSDC`,
       { address: PINNED_RELEASE.cUSDC, abi: WRAPPER_ABI, functionName: "setOperator", args: [PINNED_RELEASE.vault, 0] },
       acct,
       acctGen
     );
     const rec = await sendTx(
-      `Revoking pinned Vault ${PINNED_RELEASE.vault} on cWBNB`,
+      `step 2 of 2, remove the vault ${shortHex(PINNED_RELEASE.vault)} from your cWBNB`,
       { address: PINNED_RELEASE.cWBNB, abi: WRAPPER_ABI, functionName: "setOperator", args: [PINNED_RELEASE.vault, 0] },
       acct,
       acctGen
@@ -819,7 +960,7 @@ async function handleRevokeOperators() {
     setBanner(["Pinned Vault operator authority revoked on both cUSDC & cWBNB (", { tx: rec.transactionHash }, ")."], "ok", acctGen);
     await refreshWalletReadiness();
   } catch (err) {
-    setBanner(`Revoke failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", acctGen);
+    reportError("Revoke failed", err, acctGen);
   } finally {
     setBusy(false);
   }
@@ -838,7 +979,7 @@ function updateComposerUI() {
   const twapWrap = $("twap-slices-wrap");
   const twapHint = $("twap-total-hint");
   const quickPills = $("quick-amounts");
-  const slicesVal = Math.max(2, Math.min(16, Math.floor(Number(slicesInput?.value || 4))));
+  const slicesVal = Math.max(2, Math.min(16, Math.floor(Number(slicesInput?.value) || 4)));
   const priceE6 = state.oracleStatus === "live" ? state.priceE6 : 0n;
 
   twapWrap?.classList.toggle("hidden", state.mode !== "twap");
@@ -856,11 +997,16 @@ function updateComposerUI() {
     }
   }
 
+  const pctPending = isPercentPending();
+  const pctHint = `Uses ${percentLabel(state.amountPct)}. The exact amount shows once you open your balance or submit.`;
+
   if (state.side === "buy") {
     if (lbl) lbl.textContent = state.mode === "twap" ? "BUY SLICE PER EPOCH (cUSDC)" : "BUY SLICE AMOUNT (cUSDC)";
     if (unit) unit.textContent = "cUSDC";
     if (amtInput) amtInput.disabled = state.busy;
-    if (parseErr) {
+    if (pctPending) {
+      if (estEl) estEl.textContent = pctHint;
+    } else if (parseErr) {
       if (estEl) estEl.textContent = parseErr;
     } else if (priceE6 > 0n) {
       const estWbnbE6 = (parsed * 1_000_000n) / priceE6;
@@ -878,8 +1024,9 @@ function updateComposerUI() {
     }
     if (twapHint) {
       const total = parsed * BigInt(slicesVal);
-      twapHint.textContent =
-        total > MAX_UINT64
+      twapHint.textContent = pctPending
+        ? `Upfront encrypted escrow: ${percentLabel(state.amountPct)}, split over ${slicesVal} epochs`
+        : total > MAX_UINT64
           ? "Total exceeds uint64 confidential limit"
           : `Upfront encrypted escrow: ${fmtE6(total, 2)} cUSDC (${slicesVal} epochs)`;
     }
@@ -887,7 +1034,9 @@ function updateComposerUI() {
     if (lbl) lbl.textContent = state.mode === "twap" ? "SELL SLICE PER EPOCH (cWBNB)" : "SELL SLICE AMOUNT (cWBNB)";
     if (unit) unit.textContent = "cWBNB";
     if (amtInput) amtInput.disabled = state.busy;
-    if (parseErr) {
+    if (pctPending) {
+      if (estEl) estEl.textContent = pctHint;
+    } else if (parseErr) {
       if (estEl) estEl.textContent = parseErr;
     } else if (priceE6 > 0n) {
       const estUsdcE6 = (parsed * priceE6) / 1_000_000n;
@@ -905,8 +1054,9 @@ function updateComposerUI() {
     }
     if (twapHint) {
       const total = parsed * BigInt(slicesVal);
-      twapHint.textContent =
-        total > MAX_UINT64
+      twapHint.textContent = pctPending
+        ? `Upfront encrypted escrow: ${percentLabel(state.amountPct)}, split over ${slicesVal} epochs`
+        : total > MAX_UINT64
           ? "Total exceeds uint64 confidential limit"
           : `Upfront encrypted escrow: ${fmtE6(total, 4)} cWBNB (${slicesVal} epochs)`;
     }
@@ -924,7 +1074,9 @@ function updateComposerUI() {
   const btn = $("btn-submit-intent");
   if (btn) {
     if (state.mode === "single" && isCurrentEpochWindowElapsed()) {
-      btn.textContent = `CLOSE ELAPSED EPOCH #${state.currentEpochId} & OPEN #${state.currentEpochId + 1}`;
+      btn.textContent = `1. OPEN EPOCH #${state.currentEpochId + 1}, 2. THEN ORDER`;
+    } else if (!state.account) {
+      btn.textContent = "CONNECT A WALLET TO ORDER";
     } else {
       btn.textContent =
         state.mode === "twap"
@@ -998,19 +1150,15 @@ async function handleSubmitIntent() {
     rawSlicesStr: String($("input-slices")?.value ?? "4"),
     epochId: state.currentEpochId,
     closesAt: state.currentEpochClosesAt,
+    // A share picked before the balance was opened: the preflight below decrypts the balance and turns it into an amount
+    pct: isPercentPending() ? state.amountPct : null,
   };
 
   setBusy(true);
   try {
     if (snap.epochId <= 0) throw new Error("Epoch state not loaded yet.");
     if (snap.mode === "single" && chainNowSec() >= snap.closesAt) {
-      throw new Error(`Epoch #${snap.epochId} submission window elapsed; close it first to open #${snap.epochId + 1}.`);
-    }
-
-    let scaled = 0n;
-    if (snap.side !== "decoy") {
-      scaled = parseUnits6(snap.rawAmountStr);
-      if (scaled <= 0n) throw new Error("Enter a positive amount (>= 0.000001) or select DECOY (0, 0).");
+      throw new Error(`Epoch #${snap.epochId} just ended. Open Epoch #${snap.epochId + 1}, then submit again.`);
     }
 
     let slices = 1;
@@ -1020,15 +1168,27 @@ async function handleSubmitIntent() {
       slices = parsedSlices;
     }
 
-    const totalScaled = scaled * BigInt(slices);
-    if (totalScaled > MAX_UINT64) {
-      throw new Error("Total escrowed amount (slice × epochs) exceeds uint64 confidential limit.");
-    }
-
-    snap.buySlice = snap.side === "buy" ? scaled : 0n;
-    snap.sellSlice = snap.side === "sell" ? scaled : 0n;
-    snap.totalBuyNeed = snap.buySlice * BigInt(slices);
-    snap.totalSellNeed = snap.sellSlice * BigInt(slices);
+    snap.setAmount = (scaled) => {
+      if (snap.side !== "decoy" && scaled <= 0n) {
+        throw new Error("Enter a positive amount (>= 0.000001) or select DECOY (0, 0).");
+      }
+      if (scaled * BigInt(slices) > MAX_UINT64) {
+        throw new Error("Total escrowed amount (slice × epochs) exceeds uint64 confidential limit.");
+      }
+      snap.buySlice = snap.side === "buy" ? scaled : 0n;
+      snap.sellSlice = snap.side === "sell" ? scaled : 0n;
+      snap.totalBuyNeed = snap.buySlice * BigInt(slices);
+      snap.totalSellNeed = snap.sellSlice * BigInt(slices);
+    };
+    snap.resolvePercent = (balUsdc, balWbnb) => {
+      const balance = snap.side === "buy" ? balUsdc : balWbnb;
+      const unit = snap.side === "buy" ? "cUSDC" : "cWBNB";
+      if (balance === 0n) throw new Error(`You have no ${unit} yet. Get test ${unit} first.`);
+      const scaled = percentAmount(balance, snap.pct, slices);
+      snap.setAmount(scaled);
+      $("input-amount").value = fmtE6(scaled, 6).replaceAll(",", "");
+    };
+    if (snap.pct === null) snap.setAmount(snap.side === "decoy" ? 0n : parseUnits6(snap.rawAmountStr));
 
     await checkOperatorsAndUniformBalances(snap);
 
@@ -1050,10 +1210,12 @@ async function handleSubmitIntent() {
     if (snap.mode === "single") {
       // Preflight, permit signature and proof can outlast the 90s window: stop here instead of sending a tx that reverts
       if (chainNowSec() >= snap.closesAt) {
-        throw new Error(`Epoch #${snap.epochId} window elapsed while encrypting. Close it, then submit again to Epoch #${snap.epochId + 1}.`);
+        throw new Error(`Epoch #${snap.epochId} ended while your order was being encrypted, so nothing was sent. Open Epoch #${snap.epochId + 1}, then submit again.`);
       }
       const rec = await sendTx(
-        `Submitting encrypted ${snap.side.toUpperCase()} slice to Epoch #${snap.epochId}`,
+        snap.side === "decoy"
+          ? `submit a DECOY of 0 tokens to Epoch #${snap.epochId}`
+          : `submit ${snap.side.toUpperCase()} ${fmtE6(snap.buySlice || snap.sellSlice, 6)} ${snap.side === "buy" ? "cUSDC" : "cWBNB"} to Epoch #${snap.epochId}`,
         {
           address: PINNED_RELEASE.vault,
           abi: VAULT_ABI,
@@ -1063,10 +1225,7 @@ async function handleSubmitIntent() {
         snap.account,
         snap.accountGen
       );
-      state.lastSide = snap.side;
-      // Back to the default size: a share of what is left after this order is not what the user picked
-      state.amountPct = null;
-      state.amountTouched = false;
+      noteSent(snap.epochId, snap.side);
       setBanner(
         [
           `Tx included in Epoch #${snap.epochId} (`,
@@ -1083,7 +1242,7 @@ async function handleSubmitIntent() {
     } else {
       const startEpoch = chainNowSec() >= snap.closesAt ? snap.epochId + 1 : snap.epochId;
       const rec = await sendTx(
-        `Creating ${slices}-epoch encrypted TWAP schedule (from Ep #${startEpoch})`,
+        `create a ${slices}-epoch TWAP schedule from Epoch #${startEpoch}`,
         {
           address: PINNED_RELEASE.vault,
           abi: VAULT_ABI,
@@ -1104,12 +1263,17 @@ async function handleSubmitIntent() {
       );
     }
 
+    state.lastSide = snap.side;
+    // Back to the default size: a share of what is left after this order is not what the user picked
+    state.amountPct = null;
+    state.amountTouched = false;
+
     await refreshChainState();
     // Show the epoch that was just joined, so CLOSE / FINALIZE / CLAIM act on it
     await loadInspectedEpoch(snap.mode === "single" ? snap.epochId : state.inspectedEpochId);
     await loadSchedules();
   } catch (err) {
-    setBanner(zamaErrText("Submission failed", err), "err", snap.accountGen);
+    reportError("Submission failed", err, snap.accountGen);
   } finally {
     setBusy(false);
   }
@@ -1124,7 +1288,7 @@ async function handleCloseEpoch(explicitEpochId = null) {
   setBusy(true);
   try {
     const rec = await sendTx(
-      `Closing Epoch #${targetId} (homomorphic CoW netting)`,
+      `close Epoch #${targetId} and open the next one`,
       { address: PINNED_RELEASE.vault, abi: VAULT_ABI, functionName: "closeEpoch", args: [BigInt(targetId)] },
       acct,
       acctGen
@@ -1133,7 +1297,7 @@ async function handleCloseEpoch(explicitEpochId = null) {
     await loadInspectedEpoch(targetId);
     setBanner(
       state.inspectedEpoch?.status === 3 && state.inspectedEpoch.submissionCount === 0
-        ? [`Epoch #${targetId} had no orders. Epoch #${state.currentEpochId} is open now (`, { tx: rec.transactionHash }, ")."]
+        ? [`Epoch #${targetId} had no orders. Epoch #${state.currentEpochId} is open now (`, { tx: rec.transactionHash }, "). Your order is not sent yet: submit it next."]
         : state.inspectedEpoch?.status === 3
         ? [`Epoch #${targetId} auto-aborted (below quorum or past 10m close grace; `, { tx: rec.transactionHash }, "). Claim 100% refund."]
         : [`Epoch #${targetId} closed for Zama KMS public decryption (`, { tx: rec.transactionHash }, "). Next epoch auto-opened."],
@@ -1141,7 +1305,7 @@ async function handleCloseEpoch(explicitEpochId = null) {
       acctGen
     );
   } catch (err) {
-    setBanner(`closeEpoch failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", acctGen);
+    reportError("closeEpoch failed", err, acctGen);
   } finally {
     setBusy(false);
   }
@@ -1174,7 +1338,7 @@ async function handleFinalizeEpoch() {
     );
 
     const rec = await sendTx(
-      `Finalizing Epoch #${targetId} with KMS proof`,
+      `finalize Epoch #${targetId} with the Zama proof`,
       {
         address: PINNED_RELEASE.vault,
         abi: VAULT_ABI,
@@ -1194,7 +1358,7 @@ async function handleFinalizeEpoch() {
       acctGen
     );
   } catch (err) {
-    setBanner(zamaErrText("finalizeEpoch failed", err), "err", acctGen);
+    reportError("finalizeEpoch failed", err, acctGen);
   } finally {
     setBusy(false);
   }
@@ -1222,7 +1386,7 @@ async function handleAbortEpoch() {
         account: acct,
       });
       const rec = await sendTx(
-        `Aborting stalled Epoch #${targetId} (1h KMS timeout escape hatch)`,
+        `cancel Epoch #${targetId} after the 1h decryption timeout`,
         { address: PINNED_RELEASE.vault, abi: VAULT_ABI, functionName: "abortStaleEpoch", args: [BigInt(targetId)] },
         acct,
         acctGen
@@ -1239,7 +1403,7 @@ async function handleAbortEpoch() {
         account: acct,
       });
       const rec = await sendTx(
-        `Aborting Epoch #${targetId} on stale Chainlink oracle`,
+        `cancel Epoch #${targetId} because the price feed is stale`,
         { address: PINNED_RELEASE.vault, abi: VAULT_ABI, functionName: "abortEpochOnStaleOracle", args: [BigInt(targetId)] },
         acct,
         acctGen
@@ -1251,7 +1415,7 @@ async function handleAbortEpoch() {
       throw new Error("Epoch is not eligible for 1h KMS timeout abort or stale-oracle abort.");
     }
   } catch (err) {
-    setBanner(`Abort failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", acctGen);
+    reportError("Abort failed", err, acctGen);
   } finally {
     setBusy(false);
   }
@@ -1265,7 +1429,7 @@ async function handleClaimEpoch() {
   setBusy(true);
   try {
     const rec = await sendTx(
-      `Claiming encrypted fill/refund for Epoch #${targetId}`,
+      `collect your tokens from Epoch #${targetId}`,
       { address: PINNED_RELEASE.vault, abi: VAULT_ABI, functionName: "claim", args: [BigInt(targetId)] },
       acct,
       acctGen
@@ -1277,7 +1441,7 @@ async function handleClaimEpoch() {
     );
     await loadInspectedEpoch(targetId);
   } catch (err) {
-    setBanner(`Claim failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", acctGen);
+    reportError("Claim failed", err, acctGen);
   } finally {
     setBusy(false);
   }
@@ -1385,11 +1549,13 @@ async function handleLoadReceiptHandles() {
 
 async function handleUserDecrypt() {
   if (!canWriteOnChain()) return;
+  setBusy(true); // before the first read, so a double click cannot start two decryptions
   // Always re-read: a position claimed since the last read has new receipt handles
   await handleLoadReceiptHandles();
   const h = state.lastReceiptHandles;
   if (!h || !h.initialized) {
-    setBanner("No position found for that trader and epoch.", "err", state.accountGen);
+    setBanner("No order found for that wallet and epoch.", "err", state.accountGen);
+    setBusy(false);
     return;
   }
 
@@ -1398,10 +1564,10 @@ async function handleUserDecrypt() {
   const reqAccount = state.account;
   const reqChain = state.walletChainId;
   const reqAcctGen = state.accountGen;
-  setBusy(true);
   try {
-    setBanner("Sign EIP-712 permit in your wallet to decrypt authorized handles via Zama KMS…", "info", reqAcctGen);
     const sdk = await getZamaSdk();
+    await ensurePermit(sdk);
+    setBanner("Decrypting this receipt via Zama KMS…", "info", reqAcctGen);
     const items = [
       { encryptedValue: h.hBuy, contractAddress: PINNED_RELEASE.vault },
       { encryptedValue: h.hSell, contractAddress: PINNED_RELEASE.vault },
@@ -1420,6 +1586,7 @@ async function handleUserDecrypt() {
       !eqAddr(state.account, reqAccount) ||
       state.walletChainId !== reqChain
     ) {
+      clearBanner(); // another receipt was selected meanwhile
       return;
     }
 
@@ -1457,8 +1624,11 @@ async function handleUserDecrypt() {
     }
     setBanner("Authorized EIP-712 decryption succeeded via live Zama KMS!", "ok", reqAcctGen);
   } catch (err) {
-    if (reqDecSeq !== state.decryptSeq || reqReceiptSeq !== state.receiptSeq) return;
-    setBanner(zamaErrText("ACL / Decryption rejected by Zama KMS", err), "err", reqAcctGen);
+    if (reqDecSeq !== state.decryptSeq || reqReceiptSeq !== state.receiptSeq) {
+      clearBanner();
+      return;
+    }
+    reportError("ACL / Decryption rejected by Zama KMS", err, reqAcctGen);
   } finally {
     setBusy(false);
   }
@@ -1476,7 +1646,7 @@ async function handleGrantAudit() {
       throw new Error("Enter a valid non-zero 0x auditor wallet address.");
     }
     const rec = await sendTx(
-      `Granting scoped Epoch #${epId.toString()} audit ACL to ${shortHex(auditor)}`,
+      `let ${shortHex(auditor)} read your Epoch #${epId.toString()} receipt`,
       { address: PINNED_RELEASE.vault, abi: VAULT_ABI, functionName: "grantAuditAccess", args: [epId, auditor] },
       acct,
       acctGen
@@ -1487,7 +1657,7 @@ async function handleGrantAudit() {
       acctGen
     );
   } catch (err) {
-    setBanner(`grantAuditAccess failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", acctGen);
+    reportError("grantAuditAccess failed", err, acctGen);
   } finally {
     setBusy(false);
   }
@@ -1652,7 +1822,9 @@ async function loadInspectedEpoch(epochId, { quiet = false } = {}) {
     $("ep-price").textContent =
       ep.clearingPriceE6 > 0n ? `$${fmtE6(ep.clearingPriceE6, 4)} / BNB` : "Snaps at closeEpoch";
     $("ep-quorum").textContent =
-      ep.status >= 2
+      ep.status === 3
+        ? `NOT SETTLED (min k=${ep.minQuorum})` // below quorum, late close or timeout: the chain does not say which
+        : ep.status === 2
         ? `${ep.quorumMet ? "MET" : "NOT MET"} (min k=${ep.minQuorum})`
         : `Encrypted k ≥ ${ep.minQuorum}`;
     $("ep-net-wbnb").textContent =
@@ -1738,7 +1910,7 @@ async function renderScheduleCard(id) {
             }
             ${
               due && hasVerifiedWallet()
-                ? `<button class="btn-micro mono" data-drip-id="${id}" type="button"${lock}>EXECUTE SLICE</button>`
+                ? `<button class="btn-micro mono" data-drip-id="${id}"${isOwner ? " data-own" : ""} type="button"${lock}>EXECUTE SLICE</button>`
                 : ""
             }
             ${
@@ -1767,6 +1939,9 @@ function escrowKey(h) {
 /* Next-step guide & encrypted balance display                          */
 /* ------------------------------------------------------------------ */
 const GUIDE_SCAN_EPOCHS = 30; // how far back to look for an order that still needs CLOSE / FINALIZE / CLAIM
+const GUIDE_OLD_EPOCHS = 1_200; // older epochs checked once per wallet
+const GUIDE_SCAN_SCHEDULES = 12;
+const WALLET_WAIT_SEC = 12; // then offer to stop waiting
 const GUIDE_MIN_ORDER_SEC = 50; // encryption, wallet prompts and a counter slice rarely fit in less
 const GUIDE_MIN_SLICE_SEC = 8;
 const GUIDE_MIN_GAS_WEI = 500_000_000_000_000n; // 0.0005 tBNB
@@ -1784,6 +1959,9 @@ function resetGuide() {
   state.bal = null;
   state.balHidden = false;
   state.balUpdating = false;
+  state.sentIn = new Map();
+  state.oldOrderIds = [];
+  state.oldScanned = false;
   if (state.amountPct !== null) {
     // The amount came from the previous wallet's balance
     state.amountPct = null;
@@ -1812,6 +1990,12 @@ async function refreshGuide() {
     const cur = Number(await vault("currentEpochId"));
     const ids = [];
     for (let i = cur; i >= Math.max(1, cur - GUIDE_SCAN_EPOCHS + 1); i--) ids.push(i);
+    ids.push(...state.oldOrderIds.filter((i) => i <= cur - GUIDE_SCAN_EPOCHS));
+    const lastSchedule = Number(await vault("nextScheduleId")) - 1;
+    const scheduleIds = [...COUNTER_SCHEDULES.buy];
+    for (let i = lastSchedule; i > Math.max(0, lastSchedule - GUIDE_SCAN_SCHEDULES); i--) {
+      if (!scheduleIds.includes(i)) scheduleIds.push(i);
+    }
 
     const [gas, opUsdc, opWbnb, hUsdc, hWbnb, schedules, positions] = await Promise.all([
       state.publicClient.getBalance({ address: acct }),
@@ -1819,7 +2003,7 @@ async function refreshGuide() {
       read(PINNED_RELEASE.cWBNB, WRAPPER_ABI, "isOperator", [acct, PINNED_RELEASE.vault]),
       read(PINNED_RELEASE.cUSDC, WRAPPER_ABI, "confidentialBalanceOf", [acct]),
       read(PINNED_RELEASE.cWBNB, WRAPPER_ABI, "confidentialBalanceOf", [acct]),
-      Promise.all(COUNTER_SCHEDULES.buy.map(async (id) => ({ id, sc: await vault("schedules", [BigInt(id)]) }))),
+      Promise.all(scheduleIds.map(async (id) => ({ id, sc: await vault("schedules", [BigInt(id)]) }))),
       Promise.all(ids.map(async (id) => ({ id, pos: await vault("getPositionHandles", [BigInt(id), acct]) }))),
     ]);
 
@@ -1839,20 +2023,30 @@ async function refreshGuide() {
     );
     if (seq !== state.guideSeq || gen !== state.accountGen) return;
 
+    const due = schedules.filter(({ sc }) => sc[1] && Number(sc[4]) <= cur);
     state.guide = {
       gas,
       opsOn: opUsdc && opWbnb,
       hUsdc,
       hWbnb,
-      orders,
-      dueCounters: schedules
-        .filter(({ sc }) => sc[1] && !eqAddr(sc[0], acct) && Number(sc[4]) <= cur)
-        .map(({ id }) => id),
+      // A decoy this session sent moves no tokens: nothing to collect from it
+      orders: orders.filter((o) => state.sentIn.get(o.epochId)?.real !== false),
+      dueCounters: due.filter(({ id, sc }) => COUNTER_SCHEDULES.buy.includes(id) && !eqAddr(sc[0], acct)).map(({ id }) => id),
+      ownTwap:
+        schedules
+          .filter(({ sc }) => sc[1] && eqAddr(sc[0], acct))
+          .map(({ id, sc }) => ({ id, next: Number(sc[4]), left: Number(sc[2]) - Number(sc[3]) }))
+          .sort((a, b) => a.next - b.next)[0] || null,
+      epochId: cur,
     };
     state.guidePending = false;
     state.guideRetries = 0;
     renderGuide();
     if (state.bal && (state.bal.hUsdc !== hUsdc || state.bal.hWbnb !== hWbnb)) refreshBalances();
+    if (!state.oldScanned) {
+      state.oldScanned = true;
+      scanOldOrders(cur - GUIDE_SCAN_EPOCHS);
+    }
   } catch (err) {
     if (seq !== state.guideSeq) return;
     if (state.guideRetries < 6) {
@@ -1865,6 +2059,61 @@ async function refreshGuide() {
       console.warn("Guide refresh warning:", err);
     }
     renderGuide();
+  }
+}
+
+/** Once per wallet: finds tokens still waiting in epochs older than the regular scan, so none are forgotten. */
+async function scanOldOrders(newest) {
+  const acct = state.account;
+  const gen = state.accountGen;
+  const found = [];
+  try {
+    for (let hi = newest; hi >= Math.max(1, newest - GUIDE_OLD_EPOCHS + 1); hi -= 60) {
+      const ids = [];
+      for (let i = hi; i > Math.max(0, hi - 60); i--) ids.push(i);
+      const rows = await Promise.all(
+        ids.map((id) =>
+          state.publicClient.readContract({
+            address: PINNED_RELEASE.vault,
+            abi: VAULT_ABI,
+            functionName: "getPositionHandles",
+            args: [BigInt(id), acct],
+          })
+        )
+      );
+      if (gen !== state.accountGen) return;
+      rows.forEach((pos, i) => pos[0] && !pos[1] && found.push(ids[i]));
+    }
+  } catch (err) {
+    if (gen === state.accountGen) state.oldScanned = false; // the next refresh tries again
+    console.warn("Older epoch scan warning:", err);
+    return;
+  }
+  if (found.length === 0) return;
+  state.oldOrderIds = found;
+  refreshGuide();
+}
+
+// What this tab sent, kept across a reload (wallet apps reload pages often). It never leaves the device and goes with the tab.
+const sentKey = () => `antiphase:sent:${(state.account || "").toLowerCase()}`;
+
+function loadSent() {
+  try {
+    const rows = JSON.parse(sessionStorage.getItem(sentKey()) || "[]");
+    return new Map(rows.filter(([id, v]) => Number.isInteger(id) && Number.isInteger(v?.count)));
+  } catch {
+    return new Map();
+  }
+}
+
+function noteSent(epochId, side) {
+  const s = state.sentIn.get(epochId) || { count: 0, real: false, side: null };
+  const real = side !== "decoy";
+  state.sentIn.set(epochId, { count: s.count + 1, real: s.real || real, side: real && side ? side : s.side });
+  try {
+    sessionStorage.setItem(sentKey(), JSON.stringify([...state.sentIn].slice(-8)));
+  } catch {
+    // Storage can be blocked: the guide then only knows this until the next reload
   }
 }
 
@@ -1882,6 +2131,12 @@ async function onInspected(epochId, action) {
 
 function guideStep() {
   const step = (kicker, text, label, run = null) => ({ kicker, text, label, run });
+  if (state.walletAsk) {
+    return Date.now() - state.walletAsk.since < WALLET_WAIT_SEC * 1000
+      ? step("CONFIRM IN YOUR WALLET", state.walletAsk.text, "WAITING")
+      : step("CONFIRM IN YOUR WALLET", `${state.walletAsk.text} No prompt? Open your wallet app.`, "STOP WAITING", state.walletAsk.stop);
+  }
+  if (state.connecting) return step("CONNECTING", "Reading your wallet from the chain.", "PLEASE WAIT");
   if (!state.account) {
     return step("START", "Connect a wallet to place a private order on BSC Testnet.", "CONNECT WALLET", connectWallet);
   }
@@ -1893,7 +2148,7 @@ function guideStep() {
       $("btn-refresh-chain")?.click()
     );
   }
-  if (state.busy) return step("WORKING", "Follow the message above. If your wallet is open, confirm there.", "PLEASE WAIT");
+  if (state.busy) return step("WORKING", "Nothing to do right now. The message above shows the progress.", "PLEASE WAIT");
   const g = state.guide;
   if (!g || state.guidePending) return step("UPDATING", "Reading your wallet from the chain.", "PLEASE WAIT");
 
@@ -1909,29 +2164,36 @@ function guideStep() {
     const n = o.epochId;
     const rem = o.closesAt - chainNowSec();
     if (o.status === 0 && rem > 0) {
-      const counter = COUNTER_SCHEDULES[state.lastSide || state.side].find((id) => g.dueCounters.includes(id));
-      if (o.submissionCount < 2 && counter && rem >= GUIDE_MIN_SLICE_SEC) {
+      const kicker = `YOUR ORDER IS IN EPOCH #${n}`;
+      // Unknown after a reload: assume one of the orders is the user's own
+      const others = o.submissionCount - (state.sentIn.get(n)?.count ?? 1);
+      if (others > 0) return step(kicker, "Another order is in too. You can settle when the timer ends.", `WAIT ${rem}s`);
+      const counter = COUNTER_SCHEDULES[state.sentIn.get(n)?.side || state.lastSide || state.side].find((id) => g.dueCounters.includes(id));
+      if (counter && rem >= GUIDE_MIN_SLICE_SEC) {
         return step(
-          `YOUR ORDER IS IN EPOCH #${n}`,
+          kicker,
           `It needs a second wallet. Run a slice of public schedule #${counter} as the other side. ${rem}s left.`,
           `EXECUTE SLICE #${counter}`,
           () => executeSlice(counter)
         );
       }
-      return step(
-        `YOUR ORDER IS IN EPOCH #${n}`,
-        o.submissionCount < 2
-          ? "Waiting for a second wallet. If nobody joins, you get everything back."
-          : "Both sides are in. You can settle when the timer ends.",
-        `WAIT ${rem}s`
-      );
+      return step(kicker, "Waiting for a second wallet. If nobody joins, you get everything back.", `WAIT ${rem}s`);
     }
     if (o.status === 0) {
-      return rem > -2
-        ? step(`EPOCH #${n} IS OVER`, "Closing opens in a moment.", "PLEASE WAIT")
-        : step(`EPOCH #${n} IS OVER`, "Close it to settle your order.", `CLOSE EPOCH #${n}`, () =>
-            onInspected(n, () => handleCloseEpoch(n))
-          );
+      if (rem > -2) return step(`EPOCH #${n} IS OVER`, "Closing opens in a moment.", "PLEASE WAIT");
+      // With enough orders in, closing snaps the price, so it needs a live feed
+      const needsPrice = o.submissionCount >= state.currentEpochMinQuorum && -rem <= MAX_CLOSE_GRACE_SEC;
+      if (needsPrice && state.oracleStatus === "stale") {
+        return step(`EPOCH #${n} CANNOT SETTLE`, "The BNB price feed is too old. Cancel the epoch to get your order back.", "CANCEL EPOCH", () =>
+          onInspected(n, handleAbortEpoch)
+        );
+      }
+      if (needsPrice && state.oracleStatus !== "live") {
+        return step(`EPOCH #${n} IS OVER`, "The network did not answer. Refresh, then close the epoch.", "REFRESH", () =>
+          $("btn-refresh-chain")?.click()
+        );
+      }
+      return step(`EPOCH #${n} IS OVER`, "Close it to settle your order.", `CLOSE EPOCH #${n}`, () => onInspected(n, () => handleCloseEpoch(n)));
     }
     if (o.status === 1) {
       return chainNowSec() >= o.closedAt + DECRYPT_TIMEOUT_SEC
@@ -1967,13 +2229,39 @@ function guideStep() {
       $("btn-refresh-chain")?.click()
     );
   }
+  const rem = state.currentEpochClosesAt - chainNowSec();
+  // Slices do not run by themselves, so the user's own schedule comes first, also after a reload.
+  // Picking SINGLE in the form is how to place another order meanwhile.
+  const own = g.ownTwap;
+  if (own && (state.mode === "twap" || !state.modePicked)) {
+    const kicker = `YOUR TWAP #${own.id}, ${own.left} ${own.left === 1 ? "SLICE" : "SLICES"} LEFT`;
+    if (rem <= 0) {
+      return step(kicker, "The last epoch is over. Open a new one to run the next slice.", "OPEN NEW EPOCH", () =>
+        handleCloseEpoch(state.currentEpochId)
+      );
+    }
+    if (own.next <= g.epochId && rem >= GUIDE_MIN_SLICE_SEC) {
+      return step(kicker, `Run its next slice in this epoch. ${rem}s left.`, `EXECUTE SLICE #${own.id}`, () => executeSlice(own.id, true));
+    }
+    return step(kicker, "Its next slice runs in the epoch after this one.", `WAIT ${rem}s`);
+  }
   let amt = 0n;
   try {
     amt = parseUnits6($("input-amount")?.value || "0");
   } catch {
     // shown by the composer
   }
-  const need = state.mode === "twap" ? amt * BigInt(Math.max(2, Math.min(16, Math.floor(Number($("input-slices")?.value) || 4)))) : amt;
+  const need = amt * BigInt(readSlices());
+  const isBuy = state.side === "buy";
+  const unit = isBuy ? "cUSDC" : "cWBNB";
+  if (state.side !== "decoy" && !state.balUpdating && (isBuy ? state.bal.usdc : state.bal.wbnb) === 0n) {
+    return isBuy
+      ? step("NO cUSDC LEFT", "Your cUSDC balance is 0. Get more test tokens to buy.", "GET 2,000 cUSDC", handleFaucetUsdc)
+      : step("NO cWBNB LEFT", "Your cWBNB balance is 0. Get more test tokens to sell.", "GET 5 cWBNB", handleFaucetWbnb);
+  }
+  if (state.side !== "decoy" && amt === 0n) {
+    return step("NEW ORDER", `Enter how much ${unit} to ${isBuy ? "pay" : "sell"}, or pick a share of your balance.`, "ENTER AMOUNT");
+  }
   if (!state.balUpdating && state.side === "buy" && need > state.bal.usdc) {
     return step("NOT ENOUGH cUSDC", "This order is bigger than your balance. Lower the amount, or get more test tokens.", "GET 2,000 cUSDC", handleFaucetUsdc);
   }
@@ -1981,9 +2269,8 @@ function guideStep() {
     return step("NOT ENOUGH cWBNB", "This order is bigger than your balance. Lower the amount, or get more test tokens.", "GET 5 cWBNB", handleFaucetWbnb);
   }
   if (state.mode === "twap") {
-    return step("NEW ORDER", "Set the amount and number of epochs below, then create the schedule.", "CREATE TWAP", handleSubmitIntent);
+    return step("NEW TWAP", "Set the amount per epoch and the number of epochs below, then create the schedule.", "CREATE TWAP", handleSubmitIntent);
   }
-  const rem = state.currentEpochClosesAt - chainNowSec();
   if (rem <= 0) {
     return step("NEW ORDER", "The last epoch is over. Open a new one, then you have 90 seconds to order.", "OPEN NEW EPOCH", handleSubmitIntent);
   }
@@ -1992,6 +2279,12 @@ function guideStep() {
   }
   if (state.side === "decoy") {
     return step("NEW ORDER", `Send a decoy: 0 tokens, looks like any other order. ${rem}s left.`, "SUBMIT DECOY", handleSubmitIntent);
+  }
+  if (isBuy ? amt < state.minActiveBuyUsdc : amt < state.minActiveSellWbnb) {
+    const min = isBuy ? `$${fmtE6(state.minActiveBuyUsdc, 0)}` : `${fmtE6(state.minActiveSellWbnb, 2)} cWBNB`;
+    return step("ORDER TOO SMALL", `Below ${min} it does not count as an active wallet, so the epoch would refund you. Raise the amount.`, "RAISE AMOUNT", () =>
+      $("input-amount")?.focus()
+    );
   }
   // Rounded, not truncated: 0.499999 reads as 0.5000
   const other = state.side === "buy" ? (amt * 1_000_000n) / state.priceE6 + 50n : (amt * state.priceE6) / 1_000_000n + 5_000n;
@@ -2052,7 +2345,7 @@ async function decryptBalances(hUsdc, hWbnb) {
   if (!isZeroHandle(hWbnb)) items.push({ encryptedValue: hWbnb, contractAddress: PINNED_RELEASE.cWBNB });
   if (items.length === 0) return [0n, 0n];
   const sdk = await getZamaSdk();
-  await sdk.permits.grantPermit([PINNED_RELEASE.cUSDC, PINNED_RELEASE.cWBNB]);
+  await ensurePermit(sdk);
   const vals = await sdk.decryption.decryptValues(items);
   // A missing value is a failed read, never a zero balance
   const pick = (h) => {
@@ -2090,19 +2383,21 @@ async function handleShowBalance() {
   setBusy(true);
   try {
     await ensureBscTestnet();
-    setBanner("Sign in your wallet to decrypt your balance. This is free and sends no transaction.", "info", gen);
+    setBanner("Reading your encrypted balance…", "info", gen);
     if (await loadBalances()) {
       state.balHidden = false;
       setBanner("Balance decrypted. Only this browser can see it, and it updates after every action.", "ok", gen);
     }
   } catch (err) {
-    setBanner(zamaErrText("Could not read your balance", err), "err", gen);
+    reportError("Could not read your balance", err, gen);
   } finally {
     setBusy(false);
   }
 }
 
 async function handleSwitchNetwork() {
+  if (state.connecting || state.busy) return;
+  state.connecting = true;
   try {
     await ensureBscTestnet();
     clearBanner();
@@ -2110,18 +2405,21 @@ async function handleSwitchNetwork() {
     refreshGuide();
     refreshWalletReadiness();
   } catch (err) {
-    setBanner(`Could not switch network: ${err?.shortMessage || err?.message || "unknown error"}`, "err", state.accountGen);
+    setBanner(errText("Could not switch network", err), "err", state.accountGen);
+  } finally {
+    state.connecting = false;
+    renderGuide();
   }
 }
 
-async function executeSlice(scheduleId) {
+async function executeSlice(scheduleId, own = false) {
   if (!canWriteOnChain()) return;
   const acct = state.account;
   const acctGen = state.accountGen;
   setBusy(true);
   try {
     const rec = await sendTx(
-      `Executing TWAP schedule #${scheduleId} slice`,
+      `execute one slice of schedule #${scheduleId}`,
       {
         address: PINNED_RELEASE.vault,
         abi: VAULT_ABI,
@@ -2131,11 +2429,12 @@ async function executeSlice(scheduleId) {
       acct,
       acctGen
     );
+    if (own) noteSent(state.currentEpochId, state.lastSide === "decoy" ? null : state.lastSide);
     setBanner([`TWAP slice dripped into Epoch #${state.currentEpochId} (`, { tx: rec.transactionHash }, ")."], "ok", acctGen);
     await loadSchedules();
     await loadInspectedEpoch(state.currentEpochId);
   } catch (err) {
-    setBanner(`Slice execution failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", acctGen);
+    reportError("Slice execution failed", err, acctGen);
   } finally {
     setBusy(false);
   }
@@ -2152,34 +2451,42 @@ function applyDefaultAmount() {
   }
 }
 
-/** Amount as a share of the decrypted balance. A TWAP escrows every slice up front, so its share is split across them. */
-function applyPercent() {
-  document.querySelectorAll("[data-pct]").forEach((b) => b.classList.toggle("active", Number(b.dataset.pct) === state.amountPct));
-  if (state.amountPct === null || !state.bal || state.busy || state.side === "decoy") return;
-  const bal = state.side === "buy" ? state.bal.usdc : state.bal.wbnb;
-  const slices = state.mode === "twap" ? BigInt(Math.max(2, Math.min(16, Math.floor(Number($("input-slices")?.value) || 4)))) : 1n;
-  $("input-amount").value = fmtE6((bal * BigInt(state.amountPct)) / 100n / slices, 6).replaceAll(",", "");
+function readSlices() {
+  return state.mode === "twap" ? Math.max(2, Math.min(16, Math.floor(Number($("input-slices")?.value) || 4))) : 1;
 }
 
-async function handlePickPercent(pct) {
+/** A TWAP escrows every slice up front, so the chosen share is split across them. */
+function percentAmount(balance, pct, slices) {
+  return (balance * BigInt(pct)) / 100n / BigInt(slices);
+}
+
+const percentLabel = (pct) => (pct === 100 ? "your whole balance" : `${pct}% of your balance`);
+const isPercentPending = () => state.amountPct !== null && !state.bal && state.side !== "decoy";
+
+/** Reflects the chosen share in the form. Without a decrypted balance the field stays empty until submit. */
+function applyPercent() {
+  document.querySelectorAll("[data-pct]").forEach((b) => {
+    const on = Number(b.dataset.pct) === state.amountPct;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", String(on));
+  });
+  const el = $("input-amount");
+  if (!el) return;
+  el.placeholder = isPercentPending() ? (state.amountPct === 100 ? "MAX" : `${state.amountPct}%`) : "0.00";
+  if (state.amountPct === null || state.busy || state.side === "decoy") return;
+  el.value = state.bal
+    ? fmtE6(percentAmount(state.side === "buy" ? state.bal.usdc : state.bal.wbnb, state.amountPct, readSlices()), 6).replaceAll(",", "")
+    : "";
+}
+
+/** Only a choice: it never opens the wallet. Clicking the chosen share again goes back to the default amount. */
+function handlePickPercent(pct) {
   if (state.busy) return;
-  if (!state.account) {
-    setBanner("Connect your wallet first. Percentages use your own balance.", "err");
-    return;
-  }
-  if (!state.bal) await handleShowBalance(); // one free signature, then the amount is filled in
-  if (!state.bal) return;
-  if ((state.side === "buy" ? state.bal.usdc : state.bal.wbnb) === 0n) {
-    setBanner(
-      state.side === "buy" ? "You have no cUSDC yet. Get 2,000 test cUSDC first." : "You have no cWBNB yet. Get 5 test cWBNB first.",
-      "err",
-      state.accountGen
-    );
-    return;
-  }
-  state.amountPct = pct;
-  state.amountTouched = true;
+  const off = state.amountPct === pct;
+  state.amountPct = off ? null : pct;
+  state.amountTouched = !off;
   applyPercent();
+  applyDefaultAmount();
   updateComposerUI();
   renderGuide();
 }
@@ -2271,8 +2578,9 @@ async function loadSchedules() {
         const acctGen = state.accountGen;
         setBusy(true);
         try {
-          setBanner(`Decrypting Schedule #${sid} slice & remaining escrow handles via EIP-712…`, "info", acctGen);
           const sdk = await getZamaSdk();
+          await ensurePermit(sdk);
+          setBanner(`Decrypting Schedule #${sid} slice & remaining escrow via Zama KMS…`, "info", acctGen);
           const items = [
             { encryptedValue: h.sliceBuyUsdc, contractAddress: PINNED_RELEASE.vault },
             { encryptedValue: h.sliceSellWbnb, contractAddress: PINNED_RELEASE.vault },
@@ -2295,7 +2603,7 @@ async function loadSchedules() {
           }
           setBanner(`Schedule #${sid} credited escrow decrypted via live Zama KMS.`, "ok", acctGen);
         } catch (err) {
-          setBanner(zamaErrText("Schedule decrypt failed", err), "err", acctGen);
+          reportError("Schedule decrypt failed", err, acctGen);
         } finally {
           setBusy(false);
         }
@@ -2303,7 +2611,7 @@ async function loadSchedules() {
     });
 
     wrap.querySelectorAll("[data-drip-id]").forEach((btn) => {
-      btn.addEventListener("click", () => executeSlice(btn.dataset.dripId));
+      btn.addEventListener("click", () => executeSlice(btn.dataset.dripId, btn.dataset.own !== undefined));
     });
 
     wrap.querySelectorAll("[data-cancel-id]").forEach((btn) => {
@@ -2314,7 +2622,7 @@ async function loadSchedules() {
         setBusy(true);
         try {
           const rec = await sendTx(
-            `Cancelling TWAP schedule #${btn.dataset.cancelId}`,
+            `cancel schedule #${btn.dataset.cancelId}`,
             {
               address: PINNED_RELEASE.vault,
               abi: VAULT_ABI,
@@ -2327,7 +2635,7 @@ async function loadSchedules() {
           setBanner(["TWAP schedule cancelled & remaining encrypted balance refunded (", { tx: rec.transactionHash }, ")."], "ok", acctGen);
           await loadSchedules();
         } catch (err) {
-          setBanner(`Cancel failed: ${err?.shortMessage || err?.message || "unknown error"}`, "err", acctGen);
+          reportError("Cancel failed", err, acctGen);
         } finally {
           setBusy(false);
         }
@@ -2904,6 +3212,7 @@ function wireEvents() {
     btn.addEventListener("click", () => {
       if (state.busy) return;
       state.mode = btn.dataset.mode;
+      state.modePicked = true;
       document.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("active", b === btn));
       applyPercent();
       updateComposerUI();
@@ -2935,6 +3244,7 @@ function wireEvents() {
   $("input-slices")?.addEventListener("input", () => {
     applyPercent();
     updateComposerUI();
+    renderGuide();
   });
 
   // Clear decrypted receipt immediately when selection inputs change (closes Web M-01)
@@ -2970,7 +3280,25 @@ function wireEvents() {
   $("btn-finalize-epoch")?.addEventListener("click", handleFinalizeEpoch);
   $("btn-claim-epoch")?.addEventListener("click", handleClaimEpoch);
   $("btn-abort-epoch")?.addEventListener("click", handleAbortEpoch);
-  $("btn-load-epoch")?.addEventListener("click", () => loadInspectedEpoch($("inspect-epoch-id").value));
+  $("btn-load-epoch")?.addEventListener("click", () => {
+    const raw = ($("inspect-epoch-id")?.value || "").trim();
+    if (!/^[1-9]\d*$/.test(raw)) {
+      setBanner("Enter an epoch number, for example 12.", "err");
+      return;
+    }
+    loadInspectedEpoch(raw);
+  });
+  // Enter (or Go on a phone keyboard) does what the button next to the field does
+  for (const [field, button] of [
+    ["inspect-epoch-id", "btn-load-epoch"],
+    ["lookup-sched-id", "btn-lookup-sched"],
+    ["receipt-epoch-id", "btn-load-handles"],
+    ["receipt-trader-addr", "btn-load-handles"],
+  ]) {
+    $(field)?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") $(button)?.click();
+    });
+  }
   $("btn-load-current")?.addEventListener("click", () => loadInspectedEpoch(state.currentEpochId));
   $("btn-refresh-chain")?.addEventListener("click", async () => {
     // Allow recovering from initial manifest or RPC wiring check failure via Refresh (closes Web L-03)
@@ -3007,7 +3335,9 @@ function wireEvents() {
       clearBanner();
       state.balUpdating = false;
       await readWalletChainId();
+      syncWalletActionStates();
       refreshGuide();
+      loadSchedules();
       await refreshWalletReadiness();
     });
   }
