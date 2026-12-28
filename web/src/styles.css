@@ -1589,6 +1589,13 @@ body {
 /* ===================================================================== */
 /* RESPONSIVE BREAKPOINTS (Tablet & Mobile 390px)                        */
 /* ===================================================================== */
+/* 1280 and 1366 px laptops: the network chip would push the wallet button off screen */
+@media (min-width: 1181px) and (max-width: 1420px) {
+  #top-sync-chip {
+    display: none;
+  }
+}
+
 @media (max-width: 1180px) {
   .topbar-inner {
     flex-wrap: wrap;
